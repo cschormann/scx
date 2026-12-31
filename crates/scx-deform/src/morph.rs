@@ -80,13 +80,17 @@ use scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use scx_nurbs::Approach;
 use scx_nurbs::fit::End;
 use scx_nurbs_surface::Net;
-use scx_surface::{Aim, GapError, Inversion, Short, Surface, SurfaceError, pcurve_edge_gap};
+use scx_surface::patch::Jet;
+use scx_surface::{
+    Aim, GapError, Inversion, Plane, Short, Surface, SurfaceError, Uv, UvMap, pcurve_edge_gap,
+};
 
 use crate::NoItems;
+use crate::space::MapFault;
 
-mod enclose;
+pub(crate) mod enclose;
 
-use enclose::{Jacobian, Lack, Sole, jet1_at, lift};
+use enclose::{Jacobian, Lack, Sole, V, jet1_at, lift};
 
 /// The largest grid side and curve sample count (the pin's `MAX_SAMPLES`).
 const MAX_SAMPLES: usize = 65;
@@ -577,6 +581,114 @@ impl SurfaceMorph {
     }
 }
 
+/// What the refit asks of a map of space.
+pub(crate) trait Moves {
+    /// The image of `p`, a search warm-started at `near`.
+    fn map_near(
+        &self,
+        p: Point3,
+        near: &mut Option<Point2>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Point3, MorphError>;
+    /// The image of every point of `x`, enclosed.
+    fn enclose_point(
+        &self,
+        x: V,
+        sole: Option<Sole>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<V>, MorphError>;
+    /// The map's Jacobian over `x`.
+    fn enclose_jet(
+        &self,
+        x: V,
+        sole: &mut Option<Sole>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Result<Jacobian, Lack>, MorphError>;
+    /// The first and second derivatives over `x`, where the map gives them: `J`'s rows, and for
+    /// each coordinate of the image its Hessian's rows.
+    fn second(&self, x: V) -> Option<([V; 3], [[V; 3]; 3])> {
+        let _ = x;
+        None
+    }
+    /// Whether the map is the identity.
+    fn still(&self) -> bool;
+    /// The one motion the map is over the whole body's box.
+    fn rigid(
+        &self,
+        body: &Extent3d,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<Affine>, MorphError>;
+    /// The similarity the map is over `over`.
+    fn similarity_over(&self, over: &Extent3d) -> Option<Affine> {
+        let _ = over;
+        None
+    }
+    /// The affine map the map is all over `plane`.
+    fn affine_on(&self, plane: &Plane) -> Option<Affine> {
+        let _ = plane;
+        None
+    }
+    /// The exact image of a face's surface.
+    fn exact_surface(
+        &self,
+        surface: &Surface,
+        near: Point3,
+        over: &Extent3d,
+    ) -> Option<(Surface, Uv)> {
+        let _ = (surface, near, over);
+        None
+    }
+    /// The largest grid side and curve sample count of a fit.
+    fn most_samples(&self) -> usize {
+        MAX_SAMPLES
+    }
+}
+
+impl Moves for SurfaceMorph {
+    fn map_near(
+        &self,
+        p: Point3,
+        near: &mut Option<Point2>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Point3, MorphError> {
+        Self::map_near(self, p, near, budget, stop)
+    }
+    fn enclose_point(
+        &self,
+        x: V,
+        sole: Option<Sole>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<V>, MorphError> {
+        Self::enclose_point(self, x, sole, budget, stop)
+    }
+    fn enclose_jet(
+        &self,
+        x: V,
+        sole: &mut Option<Sole>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Result<Jacobian, Lack>, MorphError> {
+        Self::enclose_jet(self, x, sole, budget, stop)
+    }
+    fn still(&self) -> bool {
+        self.scale == 0.0
+    }
+    fn rigid(
+        &self,
+        body: &Extent3d,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<Affine>, MorphError> {
+        Self::rigid(self, body, budget, stop)
+    }
+}
+
 /// Which faces of the body move.
 #[derive(Debug, Clone, Copy)]
 pub enum Faces<'a> {
@@ -632,6 +744,8 @@ pub enum MorphRefusal {
         /// The face.
         face: FaceId,
     },
+    /// The map has no image of a point of the body.
+    Map(MapFault),
     /// A point or its image is not finite.
     NotFinite,
     /// A reference surface has no normal at the parameter a point reads.
@@ -678,6 +792,7 @@ impl fmt::Display for MorphRefusal {
             Self::Aim => "the aim is not positive and finite",
             Self::NoFaces => "the body has no faces",
             Self::NotOnBody { .. } => "a chosen face is not in the body",
+            Self::Map(e) => return e.fmt(f),
             Self::NotFinite => "a point or its image is not finite",
             Self::NoNormal => "a reference surface has no normal where a point reads it",
             Self::Miss => "a directional projection misses the base surface",
@@ -709,6 +824,11 @@ pub enum MorphDefect {
     Fit,
     /// The rigid motion was refused by the draft.
     Transform,
+    /// A face with an exact image was refused its pcurves.
+    Pcurve {
+        /// The face.
+        face: FaceId,
+    },
     /// The draft did not finish.
     Finish(Box<FinishCause>),
 }
@@ -719,6 +839,7 @@ impl fmt::Display for MorphDefect {
             Self::Search { reason } => write!(f, "the base inversion failed inside: {reason}"),
             Self::Fit => f.write_str("an interpolation of finite points failed"),
             Self::Transform => f.write_str("the draft refused the rigid motion"),
+            Self::Pcurve { face } => write!(f, "{face}: no pcurves on its exact image"),
             Self::Finish(cause) => write!(f, "the draft did not finish: {cause}"),
         }
     }
@@ -855,7 +976,7 @@ enum Fit {
 fn refit_surface(
     src: &Surface,
     dom: Extent2d,
-    map: &SurfaceMorph,
+    map: &impl Moves,
     aim: f64,
     budget: &mut Budget,
     stop: &Stop,
@@ -866,7 +987,7 @@ fn refit_surface(
     let mut passed = None;
     let grow = |n: usize, r: bool| {
         if r {
-            ((n - 1) * 2 + 1).min(MAX_SAMPLES)
+            ((n - 1) * 2 + 1).min(map.most_samples())
         } else {
             n
         }
@@ -967,11 +1088,12 @@ fn certify_surface(
     src: &Surface,
     fit: &Surface,
     (us, vs): (&[f64], &[f64]),
-    map: &SurfaceMorph,
+    map: &impl Moves,
     aim: f64,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Fit, MorphError> {
+    let smooth = once_smooth(src);
     let mut work = VecDeque::new();
     for u in us.windows(2) {
         for v in vs.windows(2) {
@@ -998,6 +1120,20 @@ fn certify_surface(
             return Ok(Fit::Refine);
         }
         let cell = Extent2d::from_corners(Point2::new(ua, va), Point2::new(ub, vb));
+        if smooth
+            && let Some(cell) = cell
+            && taylor_bound(
+                src,
+                fit,
+                map,
+                cell,
+                (um, vm),
+                (err, o.p, o.su, o.sv, f.su, f.sv),
+            )
+            .is_some_and(|b| b <= aim)
+        {
+            continue;
+        }
         let (Some(oc), Some(fc)) = (
             cell.and_then(|c| src.jet1_over(c)),
             cell.and_then(|c| fit.jet1_over(c)),
@@ -1028,13 +1164,81 @@ fn certify_surface(
     Ok(Fit::Proved)
 }
 
+/// Whether `s` is once continuously differentiable all over: every kind but a NURBS surface with
+/// a knot as often as its degree, and a procedural surface, which does not say.
+fn once_smooth(s: &Surface) -> bool {
+    match s {
+        Surface::Nurbs(n) => [
+            scx_nurbs_surface::ParamAxis::U,
+            scx_nurbs_surface::ParamAxis::V,
+        ]
+        .into_iter()
+        .all(|axis| {
+            let (knots, degree) = (n.knots(axis), n.degree(axis));
+            let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+                return false;
+            };
+            // No interior knot fills a window of `degree`.
+            knots
+                .windows(degree.max(1))
+                .all(|w| match (w.first(), w.last()) {
+                    (Some(&a), Some(&b)) => a < b || a <= lo || b >= hi,
+                    _ => false,
+                })
+                && degree > 1
+        }),
+        Surface::Procedural(_) => false,
+        _ => true,
+    }
+}
+
+/// The second-order bound of a cell's fit error, where the map gives second derivatives over it:
+///
+/// `e(m) + e_u(m) du + e_v(m) dv + (e_uu du^2 + 2 e_uv du dv + e_vv dv^2) / 2`
+///
+/// with the second partials of `e = fit - M(src)` enclosed over the cell. Its excess shrinks with
+/// the cube of the cell where [`certify_surface`]'s first-order bound shrinks with the square.
+#[allow(clippy::many_single_char_names)]
+fn taylor_bound(
+    src: &Surface,
+    fit: &Surface,
+    map: &impl Moves,
+    cell: Extent2d,
+    (um, vm): (f64, f64),
+    (err, at, ou, ov, fu, fv): (V, V, V, V, V, V),
+) -> Option<f64> {
+    let (jm, _) = map.second(at)?;
+    let (oc, fc): (Jet, Jet) = (src.jet_over(cell)?, fit.jet_over(cell)?);
+    let (j, h) = map.second(oc.p)?;
+    let times = |[a, b, c]: &[V; 3], w: V| Vec3::new(a.dot(w), b.dot(w), c.dot(w));
+    let bend = |a: V, b: V| {
+        let [x, y, z] = h.each_ref().map(|m| a.dot(times(m, b)));
+        Vec3::new(x, y, z)
+    };
+    let uu = fc.suu - (bend(oc.su, oc.su) + times(&j, oc.suu));
+    let uv = fc.suv - (bend(oc.su, oc.sv) + times(&j, oc.suv));
+    let vv = fc.svv - (bend(oc.sv, oc.sv) + times(&j, oc.svv));
+    let (lo, hi) = (cell.min(), cell.max());
+    let du = Ivl::new(lo.x, hi.x) - Ivl::from(um);
+    let dv = Ivl::new(lo.y, hi.y) - Ivl::from(vm);
+    let half = Ivl::from(0.5);
+    let e = err
+        + (fu - times(&jm, ou)) * du
+        + (fv - times(&jm, ov)) * dv
+        + uu * (half * du.square())
+        + uv * (du * dv)
+        + vv * (half * dv.square());
+    let bound = e.norm().hi;
+    bound.is_finite().then_some(bound)
+}
+
 /// The pin's `certify_curve_fit`: [`certify_surface`] over the spans of `ts`, each cut in
 /// two where not proved, at most [`CERT_SPANS`] spans.
 fn certify_curve(
     src: &Curve,
     fit: &Curve,
     ts: &[f64],
-    map: &SurfaceMorph,
+    map: &impl Moves,
     aim: f64,
     budget: &mut Budget,
     stop: &Stop,
@@ -1115,7 +1319,7 @@ fn mean_value(j: Result<Jacobian, Lack>, bound: impl FnOnce(&Jacobian) -> f64) -
 fn certify_kept(
     curve: &Curve,
     over: Extent1d,
-    map: &SurfaceMorph,
+    map: &impl Moves,
     aim: f64,
     budget: &mut Budget,
     stop: &Stop,
@@ -1167,7 +1371,7 @@ fn refit_curve(
     src: &Curve,
     over: Extent1d,
     ends: [Point3; 2],
-    map: &SurfaceMorph,
+    map: &impl Moves,
     aim: f64,
     budget: &mut Budget,
     stop: &Stop,
@@ -1209,7 +1413,7 @@ fn refit_curve(
                         proved: true,
                     }));
                 }
-                Fit::Refine if n < MAX_SAMPLES => passed = Some((fit, worst)),
+                Fit::Refine if n < map.most_samples() => passed = Some((fit, worst)),
                 Fit::Refine | Fit::Unknown => {
                     return Ok(Some(Refit {
                         fit,
@@ -1218,14 +1422,14 @@ fn refit_curve(
                     }));
                 }
             }
-        } else if n >= MAX_SAMPLES {
+        } else if n >= map.most_samples() {
             return Ok(passed.map(|(fit, miss)| Refit {
                 fit,
                 miss,
                 proved: false,
             }));
         }
-        n = ((n - 1) * 2 + 1).min(MAX_SAMPLES);
+        n = ((n - 1) * 2 + 1).min(map.most_samples());
     }
 }
 
@@ -1331,6 +1535,18 @@ pub fn morph(
     aim: Length,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, MorphError> {
+    moved(body, map, faces, aim, false, cx)
+}
+
+/// [`morph`] by any map ([`Moves`]); `exact` takes the map's exact images of faces and edges.
+pub(crate) fn moved(
+    body: &Brep,
+    map: &impl Moves,
+    faces: Faces<'_>,
+    aim: Length,
+    exact: bool,
+    cx: &mut Cx<'_>,
+) -> Result<Done<NoItems>, MorphError> {
     let refused = MorphError::Refused;
     let aim = aim.mm();
     if !(aim > 0.0 && aim.is_finite()) {
@@ -1363,7 +1579,7 @@ pub fn morph(
     let is_chosen = |f: FaceId| chosen.get(f.index()).copied().unwrap_or(false);
     let partial = body.faces().any(|f| !is_chosen(f.id()));
 
-    if map.scale() == 0.0 {
+    if map.still() {
         return finished(body.edit(), cx, budget.used());
     }
     if let Some(b) = body.bounding_box().and_then(|b| unpadded(body, b))
@@ -1444,6 +1660,7 @@ pub fn morph(
     let moves = |i: usize| !partial || (at(&on_chosen, i) && !at(&on_other, i));
     let fit_aim = aim / 4.0;
 
+    let zone = cx.doc.resolution().zone().mm();
     let mut points: Vec<Option<Point3>> = vec![None; nv];
     for v in body.vertices() {
         let i = v.id().index();
@@ -1457,7 +1674,7 @@ pub fn morph(
         if !on_moved {
             continue;
         }
-        let p = map.map(v.point(), &mut budget, cx.stop)?;
+        let p = map.map_near(v.point(), &mut None, &mut budget, cx.stop)?;
         if let Some(slot) = points.get_mut(i) {
             *slot = Some(p);
         }
@@ -1471,9 +1688,35 @@ pub fn morph(
     };
 
     let mut surfaces: Vec<(FaceId, Refit<Surface>)> = Vec::new();
+    // Faces with an exact image in its own uv: their pcurves are written again.
+    let mut remade: Vec<(FaceId, Surface)> = Vec::new();
+    // The similarity an edge moves by, from a face it bounds.
+    let mut motions: Vec<Option<Affine>> = vec![None; ne];
     for f in body.faces() {
         let id = f.id();
         if !is_chosen(id) {
+            continue;
+        }
+        if exact && let Some((s, uv, motion)) = exact_face(f, map, zone) {
+            if motion.is_some() {
+                for u in f.uses() {
+                    if let Some(m) = motions.get_mut(u.edge().id().index()) {
+                        *m = motion;
+                    }
+                }
+            }
+            if uv == Uv::Same {
+                surfaces.push((
+                    id,
+                    Refit {
+                        fit: s,
+                        miss: 0.0,
+                        proved: true,
+                    },
+                ));
+            } else {
+                remade.push((id, s));
+            }
             continue;
         }
         let dom = f
@@ -1493,6 +1736,22 @@ pub fn morph(
         let EdgeShape::Curve { curve, interval } = &g.shape else {
             continue;
         };
+        if exact {
+            let own = || {
+                let margin = g.accuracy.as_ref().map_or(0.0, |r| r.acc.length().mm()) + zone;
+                map.similarity_over(&less(e.bounding_box()?, margin))
+            };
+            if let Some(a) = motions.get(i).copied().flatten().or_else(own)
+                && let Ok((c, shift)) = curve.transformed(&a)
+                && shift == scx_curve::ParamShift::NONE
+            {
+                if let (Some(slot), Some(p)) = (curves.get_mut(i), proved.get_mut(i)) {
+                    *slot = Some(c);
+                    *p = true;
+                }
+                continue;
+            }
+        }
         let [a, b] = g.ends;
         let ends = [point_of(a), point_of(b)];
         let [Some(a), Some(b)] = ends else {
@@ -1510,7 +1769,6 @@ pub fn morph(
     }
 
     // The gaps of the chosen faces' kept pcurves on the new surfaces.
-    let zone = cx.doc.resolution().zone().mm();
     let mut bounds: Vec<(FaceId, Vec<Option<Arc<Recorded>>>)> = Vec::new();
     let mut reach = vec![0.0f64; ne];
     // Whether every use of an edge is certified.
@@ -1602,6 +1860,26 @@ pub fn morph(
         }
         bounds.push((*id, b));
     }
+    // An edge of a face with an exact image stands within its fit's miss and its old reach of it.
+    let mut rewrites = Vec::with_capacity(remade.len());
+    for (id, s) in remade {
+        let Some(f) = body.face(id) else { continue };
+        let mut within = zone;
+        let mut fitted = Vec::new();
+        for u in f.uses() {
+            let eid = u.edge().id();
+            let i = eid.index();
+            let old = u.edge().accuracy().map_or(zone, |r| r.acc.length().mm());
+            let r = miss.get(i).copied().unwrap_or(0.0) + old.max(zone);
+            within = within.max(r);
+            fitted.push(eid);
+            if let (Some(most), Some(sure)) = (reach.get_mut(i), sure.get_mut(i)) {
+                *most = most.max(r);
+                *sure = false;
+            }
+        }
+        rewrites.push((id, s, within, fitted));
+    }
 
     let mut draft = body.edit();
     for v in body.vertices() {
@@ -1643,7 +1921,61 @@ pub fn morph(
             }
         }
     }
+    for (id, s, within, fitted) in rewrites {
+        if let Some(rec) = draft.face_mut(id) {
+            rec.surface = s;
+        }
+        let none = crate::Helices {
+            bend: None,
+            edges: &[],
+        };
+        crate::fitted_pcurves(
+            &mut draft,
+            id,
+            &fitted,
+            &none,
+            *cx.doc,
+            within,
+            &mut budget,
+            cx.stop,
+        )
+        .map_err(|_| MorphError::Defect(MorphDefect::Pcurve { face: id }))?;
+    }
     finished(draft, cx, budget.used())
+}
+
+/// The exact image of face `f`'s surface under `map`, whether it keeps the uv, and the similarity
+/// its edges move by where the map is one all over the face.
+fn exact_face(
+    f: scx_brep::Face<'_>,
+    map: &impl Moves,
+    zone: f64,
+) -> Option<(Surface, Uv, Option<Affine>)> {
+    let margin = f.rim_accuracy().map_or(0.0, |a| a.length().mm()) + zone;
+    let over = less(f.bounding_box()?, margin);
+    let on_plane = || match f.surface() {
+        Surface::Plane(p) => map.affine_on(p),
+        _ => None,
+    };
+    if let Some(a) = map.similarity_over(&over).or_else(on_plane) {
+        let (s, uv) = f.surface().transformed(&a).ok()?;
+        let uv = if uv == UvMap::IDENTITY {
+            Uv::Same
+        } else {
+            Uv::Moved
+        };
+        return Some((s, uv, Some(a)));
+    }
+    let near = f
+        .loops()
+        .next()?
+        .uses()
+        .find_map(|u| match u.edge().shape() {
+            EdgeShape::Curve { curve, interval } => Some(curve.point(interval.mid())),
+            EdgeShape::Collapsed => None,
+        })?;
+    let (s, uv) = map.exact_surface(f.surface(), near, &over)?;
+    Some((s, uv, None))
 }
 
 /// A box the body's points stay within: the union of its faces' boxes, each less the margin
@@ -1702,6 +2034,7 @@ impl scx_brep::Located for MorphDefect {
     fn loci(&self) -> Vec<scx_brep::Locus> {
         match self {
             Self::Finish(c0) => c0.loci(),
+            Self::Pcurve { face } => face.loci(),
             Self::Search { .. } | Self::Fit | Self::Transform => Vec::new(),
         }
     }
@@ -1731,6 +2064,7 @@ impl scx_brep::Located for MorphRefusal {
             | Self::Within
             | Self::Aim
             | Self::NoFaces
+            | Self::Map(_)
             | Self::NotFinite
             | Self::NoNormal
             | Self::Miss

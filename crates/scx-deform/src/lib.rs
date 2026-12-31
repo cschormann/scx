@@ -42,11 +42,14 @@
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 pub mod morph;
+pub mod space;
 
 pub use morph::{
     Carry, Faces, MorphDefect, MorphError, MorphRefusal, Projection, Reference, SurfaceMorph,
     UvMatch, morph,
 };
+
+pub use space::{MapFault, SpaceMap, deform_space};
 
 use core::fmt;
 use std::sync::Arc;

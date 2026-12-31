@@ -38,7 +38,7 @@ use super::{Carry, MorphError, Projection, SurfaceMorph, across};
 
 /// Why the map was not enclosed over a box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lack {
+pub(crate) enum Lack {
     /// A foot on a curved base lies on the base domain's rim, where it need not be a zero
     /// of the foot's system: no cut of the box proves it.
     Rim,
@@ -47,7 +47,7 @@ pub(super) enum Lack {
 }
 
 /// An interval vector.
-pub(super) type V = Vec3<Ivl>;
+pub(crate) type V = Vec3<Ivl>;
 
 const ZERO: Ivl = Ivl::new(0.0, 0.0);
 const VZ: V = Vec3::new(ZERO, ZERO, ZERO);
@@ -72,7 +72,7 @@ const NEWTON_STEPS: usize = 8;
 /// and the point at its middle, which then prove only their own Krawczyk box, inside
 /// `region`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Sole {
+pub(crate) struct Sole {
     x: V,
     region: Extent2d,
 }
@@ -129,21 +129,21 @@ impl Base {
 
 /// The map's Jacobian over a box: `rows[i]` the gradient of the image's `i`th coordinate,
 /// and the slack the clamp adds to a difference of two images (module docs).
-pub(super) struct Jacobian {
-    pub(super) rows: [V; 3],
-    pub(super) slack: V,
+pub(crate) struct Jacobian {
+    pub(crate) rows: [V; 3],
+    pub(crate) slack: V,
 }
 
 impl Jacobian {
     /// `J w`.
-    pub(super) fn times(&self, w: V) -> V {
+    pub(crate) fn times(&self, w: V) -> V {
         let [a, b, c] = self.rows;
         Vec3::new(a.dot(w), b.dot(w), c.dot(w))
     }
 }
 
 /// The point `p` lifted to intervals.
-pub(super) fn lift(p: Point3) -> V {
+pub(crate) fn lift(p: Point3) -> V {
     Vec3::new(Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z))
 }
 
@@ -152,7 +152,7 @@ fn finite(v: V) -> bool {
 }
 
 /// The point and first partials of `s` at `(u, v)`, enclosed.
-pub(super) fn jet1_at(s: &Surface, u: f64, v: f64) -> Option<Jet1> {
+pub(crate) fn jet1_at(s: &Surface, u: f64, v: f64) -> Option<Jet1> {
     Patch::at(s, Point2::new(u, v))?.jet1(Ivl::from(u), Ivl::from(v))
 }
 
@@ -242,7 +242,7 @@ impl SurfaceMorph {
     /// # Errors
     ///
     /// The seed's budget and stop.
-    pub(super) fn enclose_point(
+    pub(crate) fn enclose_point(
         &self,
         x: V,
         sole: Option<Sole>,
@@ -298,7 +298,7 @@ impl SurfaceMorph {
     /// # Errors
     ///
     /// The seed's budget and stop.
-    pub(super) fn enclose_jet(
+    pub(crate) fn enclose_jet(
         &self,
         x: V,
         sole: &mut Option<Sole>,

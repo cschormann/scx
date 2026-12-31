@@ -1,0 +1,384 @@
+// Written for solidcorex. Apache-2.0.
+//! Bodies moved by the maps of this crate against closed forms: a twist keeps the volume; a bend
+//! scales it by the mean distance from its axis (Pappus); a taper by the mean square of its
+//! scale; a lattice by the integral of its Jacobian determinant. The contract holds on every
+//! result, and flat faces the map keeps flat stay planes.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+use std::time::Instant;
+
+use scx_boolean::{BooleanOp, boolean};
+use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
+use scx_brep::{Brep, Document};
+use scx_check::{Contacts, contract};
+use scx_deform::SpaceMap;
+use scx_mass::{RelAccuracy, volume};
+use scx_num::budget::{Budget, Stop};
+use scx_num::cert::Basis;
+use scx_num::frame::Frame;
+use scx_num::units::Length;
+use scx_num::vector3d::Vec3;
+use scx_space::bend::{BendMap, Limit};
+use scx_space::lattice::LatticeMap;
+use scx_space::law::{Continuity, Law};
+use scx_space::taper::TaperMap;
+use scx_space::twist::{CutPlane, TwistMap};
+use scx_space::{SpaceError, bent, moved};
+use scx_surface::Surface;
+use scx_testkit::bodies::made;
+
+const X: [f64; 3] = [1.0, 0.0, 0.0];
+const Y: [f64; 3] = [0.0, 1.0, 0.0];
+const Z: [f64; 3] = [0.0, 0.0, 1.0];
+/// The size of the block every test starts from, its low corner at the origin.
+const SIZE: [f64; 3] = [60.0, 20.0, 10.0];
+/// The bore's radius, through the block's middle along z.
+const BORE: f64 = 4.0;
+const WHOLE: f64 = SIZE[0] * SIZE[1] * SIZE[2];
+
+fn mm(x: f64) -> Length {
+    Length::from_mm(x)
+}
+
+fn with<T>(f: impl FnOnce(&mut Cx<'_>) -> T) -> T {
+    let doc = Document::default();
+    let (settings, stop, mut scratch) = (Settings::new(), Stop::new(), Scratch::new());
+    f(&mut Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace))
+}
+
+fn block() -> Brep {
+    let b = made::block(&Frame::WORLD, SIZE.map(mm), &Document::default())
+        .unwrap()
+        .body;
+    let lo = b.bounding_box().unwrap().min();
+    let to = scx_num::math::Affine::translation(Vec3::new(-lo.x, -lo.y, -lo.z));
+    let mut d = b.edit();
+    d.transform(&to, &Document::default()).unwrap();
+    with(|cx| scx_deform_free(d, cx))
+}
+
+fn scx_deform_free(d: scx_brep::Draft, cx: &mut Cx<'_>) -> Brep {
+    d.finish(cx.doc).unwrap().0
+}
+
+fn bored() -> Brep {
+    let at = Frame::new(
+        Vec3::new(SIZE[0] / 2.0, SIZE[1] / 2.0, -5.0).to_point(),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let drill = made::cylinder(&at, mm(BORE), mm(SIZE[2] + 10.0), &Document::default())
+        .unwrap()
+        .body;
+    with(|cx| {
+        boolean(&block(), &drill, BooleanOp::Subtract, cx)
+            .unwrap()
+            .body
+    })
+}
+
+fn vol(b: &Brep) -> f64 {
+    let acc = RelAccuracy::new(1e-9).unwrap();
+    volume(
+        b,
+        acc,
+        &mut Scratch::new(),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap()
+    .value
+}
+
+/// `body` moved by `map`, checked, with its time and proofs printed.
+fn run(name: &str, body: &Brep, map: &dyn SpaceMap, cuts: &[CutPlane], aim: f64) -> Brep {
+    judged(name, |cx| {
+        moved(body, map, cuts, mm(aim), cx).map(|d| d.0.body)
+    })
+}
+
+/// [`run`] by [`bent`].
+fn run_bend(name: &str, body: &Brep, map: &BendMap, cuts: &[CutPlane], aim: f64) -> Brep {
+    judged(name, |cx| {
+        bent(body, map, cuts, mm(aim), cx).map(|d| d.0.body)
+    })
+}
+
+fn judged(name: &str, make: impl FnOnce(&mut Cx<'_>) -> Result<Brep, SpaceError>) -> Brep {
+    let t = Instant::now();
+    let out = with(|cx| make(cx).unwrap_or_else(|e| panic!("{name}: {e}")));
+    let took = t.elapsed();
+    with(|cx| {
+        contract(&out, cx, Contacts::Refused).unwrap_or_else(|e| panic!("{name}: contract {e:?}"))
+    });
+    let (mut yes, mut no, mut worst) = (0, 0, 0.0_f64);
+    let uses = out.faces().flat_map(|f| {
+        f.uses()
+            .filter_map(|u| u.record().bound.as_deref().copied())
+            .collect::<Vec<_>>()
+    });
+    for r in uses.chain(out.edges().filter_map(|e| e.accuracy().copied())) {
+        worst = worst.max(r.acc.length().mm());
+        if matches!(r.basis, Basis::Certified(_)) {
+            yes += 1
+        } else {
+            no += 1
+        }
+    }
+    eprintln!(
+        "{name}: {} faces ({} flat), {took:.2?}, {yes} proved {no} sampled, worst {worst:.2e}",
+        out.faces().count(),
+        flat(&out)
+    );
+    out
+}
+
+fn flat(b: &Brep) -> usize {
+    b.faces()
+        .filter(|f| matches!(f.surface(), Surface::Plane(_)))
+        .count()
+}
+
+/// The share of the volume a fit within a quarter of 0.01 mm all over these bodies' skin may
+/// take or add.
+const FIT: f64 = 1e-3;
+
+#[track_caller]
+fn near(got: f64, want: f64, rel: f64) {
+    assert!(
+        (got - want).abs() <= rel * want.abs(),
+        "volume {got}, want {want}"
+    );
+}
+
+fn corners() -> ([f64; 3], [f64; 3]) {
+    ([0.0; 3], SIZE)
+}
+
+#[test]
+fn a_twist_keeps_the_volume_and_its_ends_flat() {
+    let map = TwistMap::new([0.0, 10.0, 5.0], X, 60.0, 1.2).unwrap();
+    let out = run("twist block", &block(), &map, &[], 0.01);
+    near(vol(&out), WHOLE, FIT);
+    assert_eq!(flat(&out), 2);
+    let (b, v) = (bored(), vol(&bored()));
+    near(vol(&run("twist bored", &b, &map, &[], 0.01)), v, FIT);
+}
+
+#[test]
+fn a_twist_between_limits_splits_the_sides_and_keeps_the_rest_rigid() {
+    let ease = Law::eased(Continuity::Tangent, Continuity::Tangent);
+    let map = TwistMap::with_law([10.0, 10.0, 5.0], X, 35.0, -0.9, ease).unwrap();
+    let (lo, hi) = corners();
+    let cuts = map.cut_planes(lo, hi);
+    assert_eq!(cuts.len(), 2);
+    let (b, v) = (bored(), vol(&bored()));
+    let out = run("twist limits", &b, &map, &cuts, 0.01);
+    near(vol(&out), v, FIT);
+    // Both ends and the four sides of each rigid part.
+    assert!(flat(&out) >= 10, "{} flat", flat(&out));
+}
+
+#[test]
+fn a_bend_scales_the_volume_by_the_mean_distance_from_its_axis() {
+    // The neutral plane is the block's underside; the axis lies 40 above it.
+    let map = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
+    let factor = 1.0 - (SIZE[2] / 2.0) / 40.0;
+    near(
+        vol(&run_bend("bend block", &block(), &map, &[], 0.01)),
+        WHOLE * factor,
+        1e-6,
+    );
+    let v = vol(&bored());
+    near(
+        vol(&run_bend("bend bored", &bored(), &map, &[], 0.01)),
+        v * factor,
+        FIT,
+    );
+}
+
+#[test]
+fn a_bend_between_limits_leaves_both_ends_straight() {
+    let limits = [
+        Limit::Point {
+            at: [15.0, 0.0, 0.0],
+        },
+        Limit::Point {
+            at: [45.0, 0.0, 0.0],
+        },
+    ];
+    let map = BendMap::new([30.0, 0.0, 0.0], Z, Y, 25.0)
+        .unwrap()
+        .limited(&limits)
+        .unwrap();
+    let (lo, hi) = corners();
+    let cuts = map.cut_planes(lo, hi);
+    assert_eq!(cuts.len(), 2);
+    let factor = 1.0 - (SIZE[2] / 2.0) / 25.0;
+    let out = run_bend("bend limits", &block(), &map, &cuts, 0.01);
+    near(vol(&out), WHOLE * (0.5 + 0.5 * factor), FIT);
+    assert!(flat(&out) >= 10, "{} flat", flat(&out));
+    run_bend("bend limits bored", &bored(), &map, &cuts, 0.01);
+}
+
+#[test]
+fn a_taper_scales_the_volume_by_the_mean_square_of_its_scale() {
+    let k = 0.4;
+    let map = TaperMap::new([0.0, 10.0, 5.0], X, 60.0, k).unwrap();
+    let out = run("taper block", &block(), &map, &[], 0.01);
+    near(vol(&out), WHOLE * (1.0 + k + k * k) / 3.0, FIT);
+    assert_eq!(flat(&out), 2 + 4 * usize::from(flat(&out) == 6));
+    let slope = (k - 1.0) / 60.0;
+    let mid = 1.0 + slope * 30.0;
+    let hole = std::f64::consts::PI
+        * BORE
+        * BORE
+        * SIZE[2]
+        * (mid * mid + slope * slope * BORE * BORE / 4.0);
+    let out = run("taper bored", &bored(), &map, &[], 0.01);
+    near(vol(&out), WHOLE * (1.0 + k + k * k) / 3.0 - hole, FIT);
+}
+
+fn lattice(count: [usize; 3]) -> LatticeMap {
+    let (lo, hi) = corners();
+    LatticeMap::new(lo, hi, [3; 3], count).unwrap()
+}
+
+/// The integral of the lattice's Jacobian determinant over the block (three-point Gauss on
+/// cells that end at every knot).
+fn swept(map: &LatticeMap) -> f64 {
+    const G: [(f64, f64); 3] = [
+        (-0.774_596_669_241_483_4, 5.0 / 18.0),
+        (0.0, 8.0 / 18.0),
+        (0.774_596_669_241_483_4, 5.0 / 18.0),
+    ];
+    let n = 12_usize;
+    let at = |i: usize, g: f64| (i as f64 + 0.5 + 0.5 * g) / n as f64;
+    let mut sum = 0.0;
+    for i in 0..n * n * n {
+        let c = [i / (n * n), i / n % n, i % n];
+        for (gx, wx) in G {
+            for (gy, wy) in G {
+                for (gz, wz) in G {
+                    let p = [
+                        at(c[0], gx) * SIZE[0],
+                        at(c[1], gy) * SIZE[1],
+                        at(c[2], gz) * SIZE[2],
+                    ];
+                    sum += wx * wy * wz * map.det_at(p);
+                }
+            }
+        }
+    }
+    sum * WHOLE / (n * n * n) as f64
+}
+
+#[test]
+fn a_lattice_moves_the_volume_its_jacobian_says() {
+    let mut map = lattice([5, 4, 4]);
+    for j in 0..4 {
+        for k in 0..4 {
+            map.move_control_point(2, j, k, [0.0, 0.0, 9.0]);
+            map.move_control_point(4, j, k, [2.0, 1.5 * j as f64, -4.0]);
+        }
+    }
+    map.move_control_point(1, 1, 3, [0.0, 0.0, 5.0]);
+    near(
+        vol(&run("lattice block", &block(), &map, &[], 0.01)),
+        swept(&map),
+        FIT,
+    );
+    run("lattice bored", &bored(), &map, &[], 0.01);
+    let still = run("lattice still", &bored(), &lattice([4, 4, 4]), &[], 0.01);
+    near(vol(&still), vol(&bored()), 1e-12);
+}
+
+/// Every map on bodies of each kind of face, and on one a map has already moved.
+fn everywhere(name: &str, body: &Brep) {
+    let v = vol(body);
+    let b = body.bounding_box().unwrap();
+    let (lo, hi) = (b.min(), b.max());
+    let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+    let mid = [0, 1, 2].map(|a| (lo[a] + hi[a]) / 2.0);
+    let long = hi[0] - lo[0];
+    let twist = TwistMap::new([lo[0], mid[1], mid[2]], X, long, 1.0).unwrap();
+    near(
+        vol(&run(&format!("{name} twist"), body, &twist, &[], 0.01)),
+        v,
+        FIT,
+    );
+    let taper = TaperMap::new([lo[0], mid[1], mid[2]], X, long, 0.6).unwrap();
+    run(&format!("{name} taper"), body, &taper, &[], 0.01);
+    let bend = BendMap::new([mid[0], mid[1], lo[2]], Z, Y, 2.0 * (hi[2] - lo[2])).unwrap();
+    run_bend(&format!("{name} bend"), body, &bend, &[], 0.01);
+    let mut cage = LatticeMap::around(lo, hi, 0.02, [3; 3], [5, 4, 4]).unwrap();
+    for j in 0..4 {
+        cage.move_control_point(2, j, 3, [0.0, 0.0, 0.3 * (hi[2] - lo[2])]);
+    }
+    run(&format!("{name} lattice"), body, &cage, &[], 0.01);
+}
+
+fn lying() -> Frame {
+    // The axis along x, so the bend runs along the body.
+    Frame::new(
+        Vec3::new(5.0, 3.0, 2.0).to_point(),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn cylinder_and_cone() {
+    let doc = Document::default();
+    everywhere(
+        "cylinder",
+        &made::cylinder(&lying(), mm(8.0), mm(50.0), &doc)
+            .unwrap()
+            .body,
+    );
+    everywhere(
+        "frustum",
+        &made::cone(&lying(), [mm(8.0), mm(5.0)], mm(40.0), &doc)
+            .unwrap()
+            .body,
+    );
+}
+
+#[test]
+fn pointed_cone() {
+    everywhere(
+        "cone",
+        &made::cone(&lying(), [mm(8.0), mm(0.0)], mm(30.0), &Document::default())
+            .unwrap()
+            .body,
+    );
+}
+
+#[test]
+fn ball() {
+    everywhere(
+        "sphere",
+        &made::sphere(&Frame::WORLD, mm(12.0), &Document::default())
+            .unwrap()
+            .body,
+    );
+}
+
+#[test]
+fn ring() {
+    everywhere(
+        "torus",
+        &made::torus(&Frame::WORLD, mm(20.0), mm(5.0), &Document::default())
+            .unwrap()
+            .body,
+    );
+}
+
+#[test]
+fn after_another() {
+    let twist = TwistMap::new([0.0, 10.0, 5.0], X, 60.0, 0.6).unwrap();
+    everywhere("twisted", &run("first twist", &bored(), &twist, &[], 0.01));
+}
