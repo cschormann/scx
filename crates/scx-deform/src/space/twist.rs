@@ -37,7 +37,7 @@ use scx_surface::Plane;
 
 use crate::space::bend::{Limit, PARALLEL_TO_ROUNDING};
 use crate::space::law::{Law, bounded_sin_cos as sin_cos_certified};
-use crate::space::{Result, SLACK, motion, square_at, square_plane};
+use crate::space::{Result, SLACK, middle, motion, square_at, square_plane};
 
 const OP: &str = "deform::twist";
 
@@ -709,6 +709,15 @@ impl SpaceMap for TwistMap {
         self.cut_planes(over.map(|(lo, _)| lo), over.map(|(_, hi)| hi))
     }
 
+    fn one_side(&self, points: &[Point3]) -> Option<Box<dyn SpaceMap>> {
+        let z = middle(points, |p| self.local([p.x, p.y, p.z])[2])?;
+        let piece = self.piece_over(Ivl::from(z))?;
+        Some(Box::new(Self {
+            piece,
+            ..self.clone()
+        }))
+    }
+
     fn map_point(&self, p: Point3) -> Result<Point3> {
         let out = self.twisted([p.x, p.y, p.z]);
         if !out.iter().all(|c| c.is_finite()) {
@@ -790,12 +799,12 @@ impl SpaceMap for TwistMap {
 
     fn similarity_over(&self, over: Box3) -> Option<Affine> {
         let [_, _, z] = self.local_box(over)?;
-        let theta = if z.hi <= SLACK {
-            self.start_angle
-        } else if z.lo >= self.length - SLACK {
-            self.end_angle
-        } else {
-            return None;
+        let theta = match self.piece {
+            Piece::Before => self.start_angle,
+            Piece::After => self.end_angle,
+            Piece::Whole if z.hi <= SLACK => self.start_angle,
+            Piece::Whole if z.lo >= self.length - SLACK => self.end_angle,
+            Piece::Within | Piece::Whole => return None,
         };
         Some(self.turned(theta))
     }

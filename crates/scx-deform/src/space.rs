@@ -137,6 +137,15 @@ pub trait SpaceMap: Sync {
         Vec::new()
     }
 
+    /// The one smooth map this is on the side of its creases that `points` lie on, carried on past
+    /// them; `None` where the map is smooth as it is. A face cut at a slant is fitted over a
+    /// rectangle of its uv that reaches past the cut, where the map itself has a kink no fit
+    /// follows.
+    fn one_side(&self, points: &[Point3]) -> Option<Box<dyn SpaceMap>> {
+        let _ = points;
+        None
+    }
+
     /// The closed-form map this one is everywhere, where it is one: [`deform`](crate::deform())
     /// then moves a body whose faces all have plain exact images.
     fn closed_form(&self) -> Option<VolumeMap> {
@@ -229,6 +238,22 @@ fn along(shape: &EdgeShape) -> Vec<Point3> {
     }
 }
 
+/// The middle of the stretch `at` takes over `points`, `None` for none.
+fn middle(points: &[Point3], at: impl Fn(&Point3) -> f64) -> Option<f64> {
+    let (lo, hi) = points
+        .iter()
+        .map(at)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
+            (lo.min(s), hi.max(s))
+        });
+    (lo <= hi).then(|| f64::midpoint(lo, hi))
+}
+
+/// Points along every edge of `face`.
+fn around(face: scx_brep::Face<'_>) -> Vec<Point3> {
+    face.uses().flat_map(|u| along(u.edge().shape())).collect()
+}
+
 /// A face with edges on both sides of one of `planes`, by more than `slack`.
 fn across(body: &Brep, planes: &[Plane], slack: f64) -> Option<FaceId> {
     let crosses = |points: &[Point3], plane: &Plane| {
@@ -237,7 +262,7 @@ fn across(body: &Brep, planes: &[Plane], slack: f64) -> Option<FaceId> {
         points.iter().any(|p| off(p) < -slack) && points.iter().any(|p| off(p) > slack)
     };
     body.faces().find_map(|f| {
-        let points: Vec<Point3> = f.uses().flat_map(|u| along(u.edge().shape())).collect();
+        let points = around(f);
         planes
             .iter()
             .any(|plane| crosses(&points, plane))
@@ -347,6 +372,10 @@ impl Moves for Space<'_> {
         over: &Extent3d,
     ) -> Option<(Surface, Uv)> {
         self.0.exact_surface(surface, near, box_of(over))
+    }
+
+    fn one_side(&self, face: scx_brep::Face<'_>) -> Option<Box<dyn SpaceMap>> {
+        self.0.one_side(&around(face))
     }
 
     fn keeps_closure(&self) -> bool {

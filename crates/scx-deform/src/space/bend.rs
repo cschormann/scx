@@ -45,7 +45,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Bend, Plane, Surface, Uv, VolumeMap};
 
 use crate::space::sin_cos_over as sin_cos_certified;
-use crate::space::{Result, SLACK, motion, plain_image, square_at, square_plane};
+use crate::space::{Result, SLACK, middle, motion, plain_image, square_at, square_plane};
 
 const OP: &str = "deform::bend";
 
@@ -669,6 +669,15 @@ impl SpaceMap for BendMap {
         check_turn(self, points.iter().map(|p| [p.x, p.y, p.z]))
     }
 
+    fn one_side(&self, points: &[Point3]) -> Option<Box<dyn SpaceMap>> {
+        if self.start.is_none() && self.end.is_none() {
+            return None;
+        }
+        let s = middle(points, |p| self.local([p.x, p.y, p.z])[0])?;
+        let piece = self.piece_at(s);
+        Some(Box::new(Self { piece, ..*self }))
+    }
+
     fn map_point(&self, p: Point3) -> Result<Point3> {
         let l = self.local([p.x, p.y, p.z]);
         // Only the bending slab must stay this side of the axis: the rest moves rigidly.
@@ -806,14 +815,11 @@ impl SpaceMap for BendMap {
 
     fn similarity_over(&self, over: Box3) -> Option<Affine> {
         let [s, _, _] = self.local_box(over)?;
-        let (start, end) = (self.start?, self.end);
-        let at = if s.hi <= start + SLACK {
-            start
-        } else {
-            return match end {
-                Some(end) if s.lo >= end - SLACK => Some(self.slice(end)),
-                _ => None,
-            };
+        let (lo, hi) = self.slab();
+        let at = match self.piece {
+            Piece::Whole if s.hi <= lo + SLACK => lo,
+            Piece::Whole if s.lo >= hi - SLACK => hi,
+            piece => self.rigid_at(piece)?,
         };
         Some(self.slice(at))
     }

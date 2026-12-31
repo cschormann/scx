@@ -642,6 +642,12 @@ pub(crate) trait Moves {
         let _ = (surface, near, over);
         None
     }
+    /// The smooth map this is over `face`, where it is smooth only piece by piece
+    /// ([`crate::space::SpaceMap::one_side`]).
+    fn one_side(&self, face: scx_brep::Face<'_>) -> Option<Box<dyn crate::space::SpaceMap>> {
+        let _ = face;
+        None
+    }
     /// Whether the image of a surface or curve that closes smoothly closes smoothly too, so that
     /// its fit is made to.
     fn keeps_closure(&self) -> bool {
@@ -956,6 +962,51 @@ fn uniform(a: f64, b: f64, count: usize) -> Vec<f64> {
         .collect()
 }
 
+/// [`uniform`] with a place on each of `breaks`, where the source's second derivative jumps (a
+/// round surface's quarter arcs meet), and halved towards each, once more for each doubling of
+/// `count`: a smooth fit's error falls with the fourth power of the step, but across a break only
+/// with the square. `ends`: the ends are breaks too.
+fn towards(a: f64, b: f64, count: usize, breaks: &[f64], ends: bool) -> Vec<f64> {
+    if breaks.is_empty() && !ends {
+        return uniform(a, b, count);
+    }
+    let steps = count.saturating_sub(1).max(1);
+    let halvings = (steps / 4).max(1).ilog2();
+    let mut marks = vec![a];
+    // One at an end, but for rounding, is the end.
+    let edge = CLOSED * (b - a);
+    marks.extend(
+        breaks
+            .iter()
+            .copied()
+            .filter(|t| *t - a > edge && b - *t > edge),
+    );
+    marks.push(b);
+    let last = marks.len() - 2;
+    let mut out = vec![a];
+    for (i, w) in marks.windows(2).enumerate() {
+        let [lo, hi] = [w[0], w[1]];
+        let n = ((steps as f64 * (hi - lo) / (b - a)).round() as usize).max(1);
+        let h = (hi - lo) / n as f64;
+        let near = |k: u32| h / f64::from(2u32.pow(k));
+        let (from, to) = (i > 0 || ends, i < last || ends);
+        // One step between two breaks is halved from its middle.
+        let first = if n == 1 && from && to { 2 } else { 1 };
+        if from {
+            out.extend((first..=halvings).rev().map(|k| lo + near(k)));
+        }
+        if first == 2 && halvings > 0 {
+            out.push(f64::midpoint(lo, hi));
+        }
+        out.extend((1..n).map(|j| lo + h * j as f64));
+        if to {
+            out.extend((first..=halvings).map(|k| hi - near(k)));
+        }
+        out.push(hi);
+    }
+    out
+}
+
 /// The midpoints of consecutive parameters.
 fn mids(t: &[f64]) -> Vec<f64> {
     t.windows(2)
@@ -1023,8 +1074,8 @@ const CLOSED: f64 = 1e-9;
 /// step, so none is left at the ends themselves and the fit meets itself smoothly.
 const RUN_ON: usize = 14;
 
-/// The places of `n` uniform parameters `ts` run on by [`RUN_ON`] past each end, with the index of
-/// each one's data round the closed direction; `ts` itself where it is not closed.
+/// The parameters `ts` run on by [`RUN_ON`] past each end, round the closed direction, with the
+/// index of each one's data; `ts` itself where it is not closed.
 fn run_on(ts: &[f64], closed: bool) -> (Vec<f64>, Vec<usize>) {
     let n = ts.len();
     let (Some(&a), Some(&b)) = (ts.first(), ts.last()) else {
@@ -1033,22 +1084,29 @@ fn run_on(ts: &[f64], closed: bool) -> (Vec<f64>, Vec<usize>) {
     if !closed || n < 2 {
         return (ts.to_vec(), (0..n).collect());
     }
-    let (step, turn) = ((b - a) / (n - 1) as f64, n - 1);
-    let before = (1..=RUN_ON).rev().map(|k| a - step * k as f64);
-    let after = (1..=RUN_ON).map(|k| b + step * k as f64);
-    let index = (0..n + 2 * RUN_ON).map(|i| (i + turn * RUN_ON - RUN_ON) % turn);
-    (
-        before.chain(ts.iter().copied()).chain(after).collect(),
-        index.collect(),
-    )
+    let turn = n - 1;
+    // Whole turns before the first place, so that the count stays above zero.
+    let ahead = RUN_ON.div_ceil(turn);
+    (ahead * turn - RUN_ON..=ahead * turn + turn + RUN_ON)
+        .map(|i| {
+            let (turns, at) = (i / turn, i % turn);
+            let past = if i == ahead * turn + turn {
+                b
+            } else {
+                ts[at] + (turns as f64 - ahead as f64) * (b - a)
+            };
+            (past, at)
+        })
+        .unzip()
 }
 
 /// The bicubic net through the points `pts` (by `u`, then `v`) at `ts`, smooth across the ends of
-/// each direction that is `closed`.
+/// each direction that is `closed`; `even`: the parameters are uniform.
 fn closed_net(
     pts: &[[f64; 3]],
     ts: [&[f64]; 2],
     closed: [bool; 2],
+    even: bool,
 ) -> Option<scx_nurbs_surface::NurbsSurface<3>> {
     let [(us, iu), (vs, iv)] = [run_on(ts[0], closed[0]), run_on(ts[1], closed[1])];
     let wide = ts[1].len();
@@ -1057,11 +1115,11 @@ fn closed_net(
         .flat_map(|i| iv.iter().map(move |j| pts.get(i * wide + j).copied()))
         .collect::<Option<Vec<_>>>()?;
     let net = Net::new(us.len(), vs.len(), data).ok()?;
-    if closed == [false; 2] {
+    if closed == [false; 2] && even {
         return scx_nurbs_surface::fit::interpolate(&net, &us, &vs, (3, 3)).ok();
     }
-    // The averages of uniform parameters are the parameters, but for rounding: taken as they are,
-    // the domain's ends are knots and cutting there leaves no sliver.
+    // The parameters themselves for knots, all but the second and the last but one: the domain's
+    // ends are knots, and cutting there leaves no sliver.
     let knots = |t: &[f64]| {
         let n = t.len();
         let mut k = vec![*t.first()?; 4];
@@ -1071,6 +1129,9 @@ fn closed_net(
     };
     let fit =
         scx_nurbs_surface::fit::interpolate_on(&net, &knots(&us)?, &knots(&vs)?, &us, &vs).ok()?;
+    if closed == [false; 2] {
+        return Some(fit);
+    }
     let ends = |t: &[f64]| Some((*t.first()?, *t.last()?));
     let ((u0, u1), (v0, v1)) = (ends(ts[0])?, ends(ts[1])?);
     let over = Extent2d::from_corners(Point2::new(u0, v0), Point2::new(u1, v1))?;
@@ -1096,6 +1157,18 @@ fn refit_surface(
     } else {
         [false; 2]
     };
+    let breaks = [
+        (scx_nurbs_surface::ParamAxis::U, lo.x, hi.x),
+        (scx_nurbs_surface::ParamAxis::V, lo.y, hi.y),
+    ]
+    .map(|(axis, a, b)| {
+        if map.keeps_closure() && !matches!(src, Surface::Nurbs(_)) {
+            src.piece_breaks(axis, a, b).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    });
+    let even = breaks.iter().all(Vec::is_empty);
     let mut near = None;
     let mut passed = None;
     let grow = |n: usize, r: bool| {
@@ -1107,15 +1180,17 @@ fn refit_surface(
     };
     loop {
         stop.check()?;
-        let (us, vs) = (uniform(lo.x, hi.x, nu), uniform(lo.y, hi.y, nv));
-        let mut pts = Vec::with_capacity(nu * nv);
+        let places =
+            |a, b, n, i: usize| towards(a, b, n, &breaks[i], closed[i] && !breaks[i].is_empty());
+        let (us, vs) = (places(lo.x, hi.x, nu, 0), places(lo.y, hi.y, nv, 1));
+        let mut pts = Vec::with_capacity(us.len() * vs.len());
         // A closed direction's last points are its first ones, so the net closes exactly.
         let around = |i: usize, n: usize, closed: bool| if closed && i + 1 == n { 0 } else { i };
-        for i in 0..nu {
-            for j in 0..nv {
+        for i in 0..us.len() {
+            for j in 0..vs.len() {
                 let (Some(&u), Some(&v)) = (
-                    us.get(around(i, nu, closed[0])),
-                    vs.get(around(j, nv, closed[1])),
+                    us.get(around(i, us.len(), closed[0])),
+                    vs.get(around(j, vs.len(), closed[1])),
                 ) else {
                     return Err(MorphError::Defect(MorphDefect::Fit));
                 };
@@ -1127,8 +1202,8 @@ fn refit_surface(
                 );
             }
         }
-        let fit =
-            closed_net(&pts, [&us, &vs], closed).ok_or(MorphError::Defect(MorphDefect::Fit))?;
+        let fit = closed_net(&pts, [&us, &vs], closed, even)
+            .ok_or(MorphError::Defect(MorphDefect::Fit))?;
         let fit = Surface::Nurbs(Arc::new(fit).with_smooth_periods());
         let mut miss = |u: f64, v: f64, worst: &mut f64| -> Result<bool, MorphError> {
             let uv = Point2::new(u, v);
@@ -1504,16 +1579,27 @@ fn refit_curve(
             .tangent_dir(over.min(), Approach::Above)
             .zip(src.tangent_dir(over.max(), Approach::Below))
             .is_some_and(|(a, b)| (a.as_vec() - b.as_vec()).length() <= CLOSED);
+    let breaks = if map.keeps_closure() && !matches!(src, Curve::Nurbs(_)) {
+        src.hull_breaks(over.min(), over.max()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut near = None;
     let mut passed = None;
     loop {
         stop.check()?;
-        let ts = uniform(over.min(), over.max(), n);
-        let mut pts = Vec::with_capacity(n);
+        let ts = towards(
+            over.min(),
+            over.max(),
+            n,
+            &breaks,
+            closed && !breaks.is_empty(),
+        );
+        let mut pts = Vec::with_capacity(ts.len());
         for (i, &t) in ts.iter().enumerate() {
             let p = match i {
                 0 => ends[0],
-                _ if i + 1 == n => ends[1],
+                _ if i + 1 == ts.len() => ends[1],
                 _ => map.map_near(src.point(t), &mut near, budget, stop)?,
             };
             pts.push(p.to_vec().to_array());
@@ -1867,7 +1953,13 @@ pub(crate) fn moved(
         if !is_chosen(id) {
             continue;
         }
-        if exact && let Some((s, uv, motion)) = exact_face(f, map, zone) {
+        let side = map.one_side(f);
+        let side = side.as_deref().map(crate::space::Space);
+        let known = || match &side {
+            Some(m) => exact_face(f, m, zone),
+            None => exact_face(f, map, zone),
+        };
+        if exact && let Some((s, uv, motion)) = known() {
             if motion.is_some() {
                 for u in f.uses() {
                     if let Some(m) = motions.get_mut(u.edge().id().index()) {
@@ -1892,8 +1984,19 @@ pub(crate) fn moved(
         let dom = f
             .uv_box()
             .ok_or_else(|| refused(MorphRefusal::NoDomain { face: id }))?;
-        let s = refit_surface(f.surface(), dom, map, fit_aim, &mut budget, cx.stop)?
-            .ok_or_else(|| refused(MorphRefusal::FaceFit { face: id }))?;
+        let ours = match &side {
+            Some(m) => match refit_surface(f.surface(), dom, m, fit_aim, &mut budget, cx.stop) {
+                // The piece does not run on as far as the rectangle.
+                Err(MorphError::Refused(_)) => None,
+                done => done?,
+            },
+            None => None,
+        };
+        let s = match ours {
+            Some(s) => s,
+            None => refit_surface(f.surface(), dom, map, fit_aim, &mut budget, cx.stop)?
+                .ok_or_else(|| refused(MorphRefusal::FaceFit { face: id }))?,
+        };
         surfaces.push((id, s));
     }
     let mut curves: Vec<Option<Curve>> = vec![None; ne];

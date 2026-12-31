@@ -37,7 +37,7 @@ use scx_surface::Plane;
 
 use crate::space::bend::PARALLEL_TO_ROUNDING;
 use crate::space::law::Law;
-use crate::space::{Result, SLACK, motion, square_at, square_plane};
+use crate::space::{Result, SLACK, middle, motion, square_at, square_plane};
 
 const OP: &str = "deform::taper";
 
@@ -508,6 +508,15 @@ impl SpaceMap for TaperMap {
         self.cut_planes(over.map(|(lo, _)| lo), over.map(|(_, hi)| hi))
     }
 
+    fn one_side(&self, points: &[Point3]) -> Option<Box<dyn SpaceMap>> {
+        let z = middle(points, |p| self.local([p.x, p.y, p.z])[2])?;
+        let piece = self.piece_over(Ivl::from(z))?;
+        Some(Box::new(Self {
+            piece,
+            ..self.clone()
+        }))
+    }
+
     fn map_point(&self, p: Point3) -> Result<Point3> {
         let out = self.tapered([p.x, p.y, p.z]);
         if !out.iter().all(|c| c.is_finite()) {
@@ -577,12 +586,12 @@ impl SpaceMap for TaperMap {
 
     fn similarity_over(&self, over: Box3) -> Option<Affine> {
         let [_, _, z] = self.local_box(over)?;
-        let scales = if z.hi <= SLACK {
-            self.start_scales
-        } else if z.lo >= self.length - SLACK {
-            self.end_scales
-        } else {
-            return None;
+        let scales = match self.piece {
+            Piece::Before => self.start_scales,
+            Piece::After => self.end_scales,
+            Piece::Whole if z.hi <= SLACK => self.start_scales,
+            Piece::Whole if z.lo >= self.length - SLACK => self.end_scales,
+            Piece::Within | Piece::Whole => return None,
         };
         (scales == [1.0; 2]).then_some(Affine::IDENTITY)
     }

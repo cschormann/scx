@@ -450,3 +450,54 @@ fn a_bores_moved_wall_still_closes_on_itself() {
     });
     assert!(closed);
 }
+
+/// Limits at a slant to the body cut its faces into shapes whose uv rectangles reach past them.
+#[test]
+fn a_twist_and_a_taper_at_a_slant_to_the_body_end_inside_it() {
+    let (axis, at) = ([1.0, 0.2, -0.3], [8.0, 6.0, 8.0]);
+    let (lo, hi) = corners();
+    let twist = TwistMap::new(at, axis, 30.0, 0.7).unwrap();
+    let cuts = twist.cut_planes(lo, hi);
+    near(
+        vol(&run("slant twist", &block(), &twist, &cuts, 0.005)),
+        WHOLE,
+        FIT,
+    );
+    let taper = TaperMap::new(at, axis, 30.0, 0.7).unwrap();
+    let cuts = taper.creases([(lo[0], hi[0]), (lo[1], hi[1]), (lo[2], hi[2])]);
+    assert_eq!(cuts.len(), 2);
+    let out = run("slant taper", &block(), &taper, &cuts, 0.005);
+    // Before the taper nothing moves: the end and the sides there stay flat.
+    assert!(flat(&out) >= 5, "{} flat", flat(&out));
+}
+
+/// A washer bent about an axis beside it, down to a tenth of a micron.
+#[test]
+fn a_washer_bends_at_a_fine_aim() {
+    let along_y = |y: f64| {
+        Frame::new(
+            Vec3::new(0.0, y, 0.0).to_point(),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap()
+    };
+    let doc = Document::default();
+    let disc = made::cylinder(&along_y(0.0), mm(10.0), mm(5.0), &doc)
+        .unwrap()
+        .body;
+    let drill = made::cylinder(&along_y(-5.0), mm(2.5), mm(15.0), &doc)
+        .unwrap()
+        .body;
+    let washer = with(|cx| {
+        boolean(&disc, &drill, BooleanOp::Subtract, cx)
+            .unwrap()
+            .body
+    });
+    let b = washer.bounding_box().unwrap();
+    let map = BendMap::new([0.0, b.min().y, 0.0], [0.0, -1.0, 0.0], Z, 30.0).unwrap();
+    let want = vol(&washer) * (1.0 + 2.5 / 30.0);
+    for aim in [0.005, 0.001, 0.0001] {
+        near(vol(&run("washer", &washer, &map, &[], aim)), want, 1e-4);
+    }
+}
