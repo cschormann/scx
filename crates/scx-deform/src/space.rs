@@ -7,8 +7,9 @@
 //!
 //! The maps: a [`Bend`](scx_surface::Bend) that may start and end at planes ([`bend`]), a twist
 //! and a taper that follow a law along an axis ([`twist`], [`taper`], [`law`]), a B-spline lattice
-//! ([`lattice`]) and the guide curves that move its points ([`guides`]); and the rigid motion a
-//! map gives a body that rides along ([`carry`]).
+//! ([`lattice`]) and the guide curves that move its points ([`guides`]); the rigid motion a map
+//! gives a body that rides along ([`carry`]); and a display mesh moved at a drag's pace
+//! ([`draw`]).
 //!
 //! A map smooth only piece by piece (a twist between two limits) creases a face its limits
 //! cross. It names those planes ([`SpaceMap::creases`]); the caller splits the faces there first
@@ -17,6 +18,7 @@
 
 pub mod bend;
 pub mod carry;
+pub mod draw;
 pub mod guides;
 pub mod lattice;
 pub mod law;

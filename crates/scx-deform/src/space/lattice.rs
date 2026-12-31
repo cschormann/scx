@@ -513,6 +513,26 @@ impl LatticeMap {
         (i * self.axes[1].count + j) * self.axes[2].count + k
     }
 
+    /// The displacements of the control points from `(i, j, k)` on along the last axis.
+    pub(super) fn row(&self, i: usize, j: usize, k: usize) -> &[[f64; 3]] {
+        if i >= self.axes[0].count || j >= self.axes[1].count {
+            return &[];
+        }
+        let end = self.idx(i, j, self.axes[2].count);
+        self.disp.get(self.idx(i, j, k)..end).unwrap_or_default()
+    }
+
+    /// This lattice at rest with each control point displaced by its `by`, the last axis's points
+    /// next to each other; `None` for any other number of them.
+    #[must_use]
+    pub fn displaced(&self, by: &[[f64; 3]]) -> Option<Self> {
+        (by.len() == self.disp.len()).then(|| Self {
+            axes: self.axes.clone(),
+            disp: by.to_vec(),
+            nets3: std::sync::OnceLock::new(),
+        })
+    }
+
     /// Rest (undeformed) position of control point `(i, j, k)`.
     #[must_use]
     pub fn rest_point(&self, i: usize, j: usize, k: usize) -> [f64; 3] {
