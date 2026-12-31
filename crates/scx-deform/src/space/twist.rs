@@ -21,23 +21,23 @@
 //! The clamp leaves a crease in the image at the planes `z = 0` and `z = L` where the rate
 //! jumps (where the law's slope is not zero), and a jump in curvature where only its
 //! curvature is not. A face that crosses one of them has a kinked image no smooth fit follows; the caller
-//! splits the body's faces at the two planes first (`solidcore_ops::twist`). Each face then
+//! splits the body's faces at the two planes first. Each face then
 //! lies in one of three pieces, before, within or after the twist, and is mapped by that
-//! piece's own smooth map ([`SpaceMap::pieces`]), which agrees with the twist on the face.
+//! piece's own smooth map, which agrees with the twist on the face.
 
 use std::sync::Arc;
 
-use scx_deform::space::{Box3, Hessian3, JetEnclosure, SecondJetEnclosure};
-use scx_deform::{MapFault, SpaceMap};
+use crate::space::{Box3, Hessian3, JetEnclosure, SecondJetEnclosure};
+use crate::space::{MapFault, SpaceMap};
 use scx_num::fmath as det;
 use scx_num::interval::Ivl;
 use scx_num::math::Affine;
 use scx_num::vector3d::Point3;
 use scx_surface::Plane;
 
-use crate::bend::{Limit, PARALLEL_TO_ROUNDING};
-use crate::law::{Law, bounded_sin_cos as sin_cos_certified};
-use crate::{Result, SLACK, motion, square_at};
+use crate::space::bend::{Limit, PARALLEL_TO_ROUNDING};
+use crate::space::law::{Law, bounded_sin_cos as sin_cos_certified};
+use crate::space::{Result, SLACK, motion, square_at, square_plane};
 
 const OP: &str = "deform::twist";
 
@@ -46,20 +46,6 @@ const MAX_EXTENT: f64 = 1e7;
 
 /// Most whole turns a twist may make.
 const MAX_TURNS: f64 = 1000.0;
-
-/// A plane square to a twist's axis, at its start or its end ([`TwistMap::cut_planes`]):
-/// through `origin`, spanned by the unit `u_axis` and `v_axis`, over `domain` in both.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CutPlane {
-    /// A point on the plane, on the axis.
-    pub origin: [f64; 3],
-    /// The plane's first direction, square to the axis.
-    pub u_axis: [f64; 3],
-    /// The plane's second direction, square to the axis and to `u_axis`.
-    pub v_axis: [f64; 3],
-    /// The plane's extent along each direction, `[-half, half]`.
-    pub domain: [f64; 2],
-}
 
 /// Which part of the twist a map is ([`TwistMap`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,9 +479,9 @@ impl TwistMap {
 
     /// The planes square to the axis where the twist's rate jumps (its start and its end) that
     /// cut a body inside the box `lo`..`hi`: those the box reaches past on both sides by more
-    /// than rounding. Each reaches past the box.
+    /// than rounding.
     #[must_use]
-    pub fn cut_planes(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<CutPlane> {
+    pub fn cut_planes(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<Plane> {
         let (mut z_lo, mut z_hi, mut reach) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
         for corner in 0..8_u32 {
             let pick = |d: u32, l: f64, h: f64| if corner >> d & 1 == 0 { l } else { h };
@@ -513,16 +499,16 @@ impl TwistMap {
             return Vec::new();
         }
         let gap = 1e-9 * (1.0 + reach);
-        let half = 2.0 * reach + 1.0;
         let a = self.col(2);
         [0.0, self.length]
             .into_iter()
             .filter(|&z| z_lo < z - gap && z_hi > z + gap)
-            .map(|z| CutPlane {
-                origin: combine(&[(1.0, self.origin), (z, a)]),
-                u_axis: self.col(0),
-                v_axis: self.col(1),
-                domain: [-half, half],
+            .filter_map(|z| {
+                square_plane(
+                    combine(&[(1.0, self.origin), (z, a)]),
+                    self.col(0),
+                    self.col(1),
+                )
             })
             .collect()
     }
@@ -719,6 +705,10 @@ impl TwistMap {
 }
 
 impl SpaceMap for TwistMap {
+    fn creases(&self, over: Box3) -> Vec<Plane> {
+        self.cut_planes(over.map(|(lo, _)| lo), over.map(|(_, hi)| hi))
+    }
+
     fn map_point(&self, p: Point3) -> Result<Point3> {
         let out = self.twisted([p.x, p.y, p.z]);
         if !out.iter().all(|c| c.is_finite()) {
@@ -728,12 +718,8 @@ impl SpaceMap for TwistMap {
     }
 
     fn enclose_box(&self, p_box: Box3) -> Option<Box3> {
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
-        let Some((theta, _)) = self.angle_rate(x[2]) else {
-            return None;
-        };
+        let x = self.local_box(p_box)?;
+        let (theta, _) = self.angle_rate(x[2])?;
         let (s, c) = sin_cos_certified(theta);
         let v = self.world([c * x[0] - s * x[1], s * x[0] + c * x[1], x[2]]);
         let [o0, o1, o2] = self.origin;
@@ -746,12 +732,8 @@ impl SpaceMap for TwistMap {
     }
 
     fn enclose_jet(&self, p_box: Box3) -> Option<JetEnclosure> {
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
-        let Some((theta, k)) = self.angle_rate(x[2]) else {
-            return None;
-        };
+        let x = self.local_box(p_box)?;
+        let (theta, k) = self.angle_rate(x[2])?;
         let (s, c) = sin_cos_certified(theta);
         let (z, one) = (Ivl::from(0.0), Ivl::from(1.0));
         // Rows: the image's `e1`, `e2`, `a` components; columns: `x`, `y`, `z`.
@@ -769,15 +751,9 @@ impl SpaceMap for TwistMap {
     }
 
     fn enclose_second_jet(&self, p_box: Box3) -> Option<SecondJetEnclosure> {
-        let Some((j, _)) = self.enclose_jet(p_box) else {
-            return None;
-        };
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
-        let Some((s, c, [k1, k2, _])) = self.smooth_parts(&x) else {
-            return None;
-        };
+        let (j, _) = self.enclose_jet(p_box)?;
+        let x = self.local_box(p_box)?;
+        let (s, c, [k1, k2, _]) = self.smooth_parts(&x)?;
         let z = Ivl::from(0.0);
         let k1sq = k1 * k1;
         let (sx_cy, cx_sy) = (s * x[0] + c * x[1], c * x[0] - s * x[1]);

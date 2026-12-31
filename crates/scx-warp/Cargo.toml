@@ -1,0 +1,26 @@
+# Written for solidcorex.
+[package]
+name = "scx-warp"
+description = "solidcorex feature family: a body bent, twisted, tapered or moved by a lattice, proved by the contract"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Splits the faces where a map starts or ends.
+scx-boolean = { path = "../scx-boolean" }
+scx-brep = { path = "../scx-brep" }
+scx-check = { path = "../scx-check" }
+# The maps, and the bodies they give.
+scx-deform = { path = "../scx-deform" }
+scx-num = { path = "../scx-num" }
+scx-surface = { path = "../scx-surface" }
+
+[dev-dependencies]
+scx-mass = { path = "../scx-mass" }
+scx-testkit = { path = "../scx-testkit", features = ["bodies"] }
+
+[lints]
+workspace = true

@@ -203,6 +203,7 @@ Families of ready-made features. Each family depends on the crates above and not
 | [scx-gears](crates/scx-gears/README.md) | Gears, splined shafts and hubs |
 | [scx-gears-scx](crates/scx-gears-scx/README.md) | Runs the gear features on scx's bodies |
 | [scx-plastic](crates/scx-plastic/README.md) | Embossing and lips |
+| [scx-warp](crates/scx-warp/README.md) | Bending, twisting, tapering and lattice deforming a body |
 | [scx-surfacing](crates/scx-surfacing/README.md) | Fairing, filling, bridging, ruled strips and extensions |
 | [scx-paths](crates/scx-paths/README.md) | Sweeps along points and helices, and projection onto faces |
 | [scx-sheetmetal](crates/scx-sheetmetal/README.md) | Flat patterns and folding |

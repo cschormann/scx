@@ -12,10 +12,10 @@
 //! does. Scales of several pivots multiply; scaled along the curve, the part gets longer or shorter.
 //! An attached curve is twisted and scaled with the section it rides on.
 
-use scx_deform::MapFault;
+use crate::space::MapFault;
 use scx_num::fmath as det;
 
-use crate::Result;
+use crate::space::Result;
 
 type V3 = [f64; 3];
 type M3 = [V3; 3];

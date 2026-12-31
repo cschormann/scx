@@ -5,25 +5,42 @@
 //! the map is a similarity over a face or an edge, or knows a face's exact image, that is taken
 //! instead of a fit, so a flat face the map keeps flat stays a plane.
 //!
+//! The maps: a [`Bend`](scx_surface::Bend) that may start and end at planes ([`bend`]), a twist
+//! and a taper that follow a law along an axis ([`twist`], [`taper`], [`law`]), a B-spline lattice
+//! ([`lattice`]) and the guide curves that move its points ([`guides`]); and the rigid motion a
+//! map gives a body that rides along ([`carry`]).
+//!
 //! A map smooth only piece by piece (a twist between two limits) creases a face its limits
-//! cross: the caller splits the faces there first.
+//! cross. It names those planes ([`SpaceMap::creases`]); the caller splits the faces there first
+//! (`scx_boolean::split_faces`), and a face still across one is refused
+//! ([`MorphRefusal::Creased`]).
+
+pub mod bend;
+pub mod carry;
+pub mod guides;
+pub mod lattice;
+pub mod law;
+pub mod taper;
+pub mod twist;
 
 use core::fmt;
 
-use scx_brep::Brep;
 use scx_brep::op::{Cx, Done};
+use scx_brep::{Brep, EdgeShape, FaceId};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent3d::Extent3d;
+use scx_num::frame::Frame;
 use scx_num::interval::Ivl;
 use scx_num::math::Affine;
+use scx_num::trig::Trig;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_surface::{Plane, Surface, Uv};
+use scx_surface::{Image, Plane, Surface, Uv, VolumeMap};
 
-use crate::NoItems;
 use crate::morph::enclose::{Jacobian, Lack, Sole, V};
 use crate::morph::{Faces, MorphError, MorphRefusal, Moves, moved};
+use crate::{DeformError, NoItems};
 
 /// Why a map has no answer: what it is of, and the reason in plain words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +66,9 @@ impl fmt::Display for MapFault {
 }
 
 impl std::error::Error for MapFault {}
+
+/// A map's answer, or why it has none.
+pub type Result<T, E = MapFault> = core::result::Result<T, E>;
 
 /// A box of points, each coordinate as its least and greatest value.
 pub type Box3 = [(f64, f64); 3];
@@ -109,6 +129,120 @@ pub trait SpaceMap: Sync {
         let _ = (surface, near, over);
         None
     }
+
+    /// The planes the map's rate jumps at that cross `over`: a face across one is to be split
+    /// there before it is moved. None for a smooth map.
+    fn creases(&self, over: Box3) -> Vec<Plane> {
+        let _ = over;
+        Vec::new()
+    }
+
+    /// The closed-form map this one is everywhere, where it is one: [`deform`](crate::deform())
+    /// then moves a body whose faces all have plain exact images.
+    fn closed_form(&self) -> Option<VolumeMap> {
+        None
+    }
+
+    /// Refuses a map that cannot move a body with `points` on its edges one to one.
+    ///
+    /// # Errors
+    ///
+    /// The map's own reason.
+    fn check(&self, points: &[Point3]) -> Result<(), MapFault> {
+        let _ = points;
+        Ok(())
+    }
+}
+
+/// How far past a plane its rate jumps at a face may reach and still count as on one side (mm):
+/// a face cut there has a box that rounds across it.
+const SLACK: f64 = 1e-7;
+
+/// The sine and cosine over `angle`, enclosed.
+fn sin_cos_over(angle: Ivl) -> (Ivl, Ivl) {
+    Trig::sin_cos(angle)
+}
+
+/// The affine map `p -> turn (p - from) + to`, `turn` linear.
+fn motion(from: [f64; 3], to: [f64; 3], turn: impl Fn([f64; 3]) -> [f64; 3]) -> Affine {
+    let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let moved = turn(from);
+    Affine::from_axes(
+        v(turn([1.0, 0.0, 0.0])),
+        v(turn([0.0, 1.0, 0.0])),
+        v(turn([0.0, 0.0, 1.0])),
+        v([to[0] - moved[0], to[1] - moved[1], to[2] - moved[2]]).to_point(),
+    )
+}
+
+/// The plane through `origin` spanned by the unit `u` and `v`, square to each other.
+fn square_plane(origin: [f64; 3], u: [f64; 3], v: [f64; 3]) -> Option<Plane> {
+    let w = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    Frame::new(w(origin).to_point(), w(u).cross(w(v)), w(u)).map(Plane::new)
+}
+
+/// Where along the unit `axis` from `origin` a plane square to it lies; `None` for any other.
+fn square_at(plane: &Plane, origin: [f64; 3], axis: [f64; 3]) -> Option<f64> {
+    let f = plane.frame();
+    let (n, o) = (f.z().as_vec(), f.origin());
+    let a = Vec3::new(axis[0], axis[1], axis[2]);
+    if n.cross(a).length() > 1e-12 {
+        return None;
+    }
+    let from = Vec3::new(o.x - origin[0], o.y - origin[1], o.z - origin[2]);
+    Some(from.dot(a))
+}
+
+/// The exact image of `surface` by `map` where it is one of the plain kinds: a free-form or
+/// procedural one costs more in everything that follows than a fit.
+fn plain_image(map: &VolumeMap, surface: &Surface, near: Point3) -> Option<(Surface, Uv)> {
+    let plain = |s: &Surface| !matches!(s, Surface::Nurbs(_) | Surface::Procedural(_));
+    if !plain(surface) {
+        return None;
+    }
+    match map.image(surface, near) {
+        Image::Exact { surface, uv } if plain(&surface) => Some((surface, uv)),
+        _ => None,
+    }
+}
+
+/// Whether `map` takes every face's surface to one of the plain kinds.
+fn by_rule(body: &Brep, map: &VolumeMap) -> bool {
+    body.faces().all(|f| {
+        let near = f.loops().next().and_then(|l| {
+            l.uses().find_map(|u| match u.edge().shape() {
+                EdgeShape::Curve { curve, interval } => Some(curve.point(interval.mid())),
+                EdgeShape::Collapsed => None,
+            })
+        });
+        near.is_some_and(|p| plain_image(map, f.surface(), p).is_some())
+    })
+}
+
+/// Points along an edge: both ends and three between.
+fn along(shape: &EdgeShape) -> Vec<Point3> {
+    match shape {
+        EdgeShape::Curve { curve, interval } => [0.0, 0.25, 0.5, 0.75, 1.0]
+            .map(|r| curve.point(interval.min() + r * (interval.max() - interval.min())))
+            .to_vec(),
+        EdgeShape::Collapsed => Vec::new(),
+    }
+}
+
+/// A face with edges on both sides of one of `planes`, by more than `slack`.
+fn across(body: &Brep, planes: &[Plane], slack: f64) -> Option<FaceId> {
+    let crosses = |points: &[Point3], plane: &Plane| {
+        let f = plane.frame();
+        let off = |p: &Point3| (*p - f.origin()).dot(f.z().as_vec());
+        points.iter().any(|p| off(p) < -slack) && points.iter().any(|p| off(p) > slack)
+    };
+    body.faces().find_map(|f| {
+        let points: Vec<Point3> = f.uses().flat_map(|u| along(u.edge().shape())).collect();
+        planes
+            .iter()
+            .any(|plane| crosses(&points, plane))
+            .then(|| f.id())
+    })
 }
 
 /// A [`SpaceMap`] as the refit reads it.
@@ -215,6 +349,10 @@ impl Moves for Space<'_> {
         self.0.exact_surface(surface, near, box_of(over))
     }
 
+    fn keeps_closure(&self) -> bool {
+        true
+    }
+
     fn most_samples(&self) -> usize {
         MOST_SAMPLES
     }
@@ -224,21 +362,42 @@ impl Moves for Space<'_> {
 /// under a tight aim needs more than the morph's 65.
 const MOST_SAMPLES: usize = 257;
 
-/// `body` moved by `map`, each fit within a quarter of `aim`; the topology and ids are kept
-/// (module docs).
+/// `body` moved by `map`; the topology and ids are kept (module docs).
 ///
-/// Where an exact image is taken and the body then cannot be finished with it, the body is made
-/// again with every face fitted, so an exact image never refuses a body that fitting makes.
+/// Where the map has a closed form and every face a plain image by it, this is
+/// [`deform`](crate::deform()): planes along a bend become cylinders, not fits. Elsewhere each fit
+/// is within a quarter of `aim`; where an exact image is taken and the body then cannot be
+/// finished with it, the body is made again with every face fitted, so an exact image never
+/// refuses a body that fitting makes.
 ///
 /// # Errors
 ///
-/// As [`morph`](crate::morph()), and [`MorphRefusal::Map`] with the map's own fault.
+/// As [`morph`](crate::morph()); [`MorphRefusal::Map`] with the map's own fault, and
+/// [`MorphRefusal::Creased`] for a face across a plane of [`SpaceMap::creases`].
 pub fn deform_space(
     body: &Brep,
     map: &dyn SpaceMap,
     aim: Length,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, MorphError> {
+    let points: Vec<Point3> = body.edges().flat_map(|e| along(e.shape())).collect();
+    map.check(&points)
+        .map_err(|e| MorphError::Refused(MorphRefusal::Map(e)))?;
+    if let Some(b) = body.bounding_box()
+        && let Some(face) = across(body, &map.creases(box_of(&b)), aim.mm())
+    {
+        return Err(MorphError::Refused(MorphRefusal::Creased { face }));
+    }
+    if let Some(exact) = map.closed_form()
+        && by_rule(body, &exact)
+    {
+        match crate::deform(body, &exact, cx) {
+            Ok(done) => return Ok(done),
+            Err(DeformError::Cancelled) => return Err(MorphError::Cancelled),
+            // No rule for some face, or no room left to look: fitted instead.
+            Err(_) => {}
+        }
+    }
     match moved(body, &Space(map), Faces::All, aim, true, cx) {
         Err(MorphError::Refused(MorphRefusal::Map(e))) => {
             Err(MorphError::Refused(MorphRefusal::Map(e)))

@@ -642,6 +642,11 @@ pub(crate) trait Moves {
         let _ = (surface, near, over);
         None
     }
+    /// Whether the image of a surface or curve that closes smoothly closes smoothly too, so that
+    /// its fit is made to.
+    fn keeps_closure(&self) -> bool {
+        false
+    }
     /// The largest grid side and curve sample count of a fit.
     fn most_samples(&self) -> usize {
         MAX_SAMPLES
@@ -746,6 +751,11 @@ pub enum MorphRefusal {
     },
     /// The map has no image of a point of the body.
     Map(MapFault),
+    /// A face lies across a plane the map's rate jumps at: it is to be split there first.
+    Creased {
+        /// The face.
+        face: FaceId,
+    },
     /// A point or its image is not finite.
     NotFinite,
     /// A reference surface has no normal at the parameter a point reads.
@@ -793,6 +803,9 @@ impl fmt::Display for MorphRefusal {
             Self::NoFaces => "the body has no faces",
             Self::NotOnBody { .. } => "a chosen face is not in the body",
             Self::Map(e) => return e.fmt(f),
+            Self::Creased { .. } => {
+                "a face lies across a plane where the deformation starts or ends: split it there first"
+            }
             Self::NotFinite => "a point or its image is not finite",
             Self::NoNormal => "a reference surface has no normal where a point reads it",
             Self::Miss => "a directional projection misses the base surface",
@@ -969,6 +982,101 @@ enum Fit {
     Unknown,
 }
 
+/// Whether `src` closes on itself smoothly over `dom` along u and along v, read at a few places
+/// across: a bore's wall, a ring.
+fn closes(src: &Surface, dom: Extent2d) -> [bool; 2] {
+    let (lo, hi) = (dom.min(), dom.max());
+    let one = |a: Point2, b: Point2, axis: usize| {
+        let ([p, q], slopes) = (
+            [a, b].map(|uv| src.point(uv)),
+            [a, b].map(|uv| {
+                let jet = jet1_at(src, uv.x, uv.y)?;
+                let d = if axis == 0 { jet.su } else { jet.sv };
+                Some(Vec3::new(d.x.mid(), d.y.mid(), d.z.mid()))
+            }),
+        );
+        let [Some(dp), Some(dq)] = slopes else {
+            return false;
+        };
+        let (lp, lq) = (dp.length(), dq.length());
+        p.distance(q) <= CLOSED * (1.0 + p.to_vec().length())
+            && lp > 0.0
+            && (dp - dq).length() <= CLOSED * (lp + lq)
+    };
+    let across = [0.0, 0.31, 0.5, 0.77, 1.0];
+    [
+        across.iter().all(|r| {
+            let v = lo.y + r * (hi.y - lo.y);
+            one(Point2::new(lo.x, v), Point2::new(hi.x, v), 0)
+        }),
+        across.iter().all(|r| {
+            let u = lo.x + r * (hi.x - lo.x);
+            one(Point2::new(u, lo.y), Point2::new(u, hi.y), 1)
+        }),
+    ]
+}
+
+/// How near (relative) a surface's or a curve's ends and slopes there are for it to be closed.
+const CLOSED: f64 = 1e-9;
+
+/// Steps a closed direction's data runs on past each end: an end condition's trace falls by 0.27 a
+/// step, so none is left at the ends themselves and the fit meets itself smoothly.
+const RUN_ON: usize = 14;
+
+/// The places of `n` uniform parameters `ts` run on by [`RUN_ON`] past each end, with the index of
+/// each one's data round the closed direction; `ts` itself where it is not closed.
+fn run_on(ts: &[f64], closed: bool) -> (Vec<f64>, Vec<usize>) {
+    let n = ts.len();
+    let (Some(&a), Some(&b)) = (ts.first(), ts.last()) else {
+        return (Vec::new(), Vec::new());
+    };
+    if !closed || n < 2 {
+        return (ts.to_vec(), (0..n).collect());
+    }
+    let (step, turn) = ((b - a) / (n - 1) as f64, n - 1);
+    let before = (1..=RUN_ON).rev().map(|k| a - step * k as f64);
+    let after = (1..=RUN_ON).map(|k| b + step * k as f64);
+    let index = (0..n + 2 * RUN_ON).map(|i| (i + turn * RUN_ON - RUN_ON) % turn);
+    (
+        before.chain(ts.iter().copied()).chain(after).collect(),
+        index.collect(),
+    )
+}
+
+/// The bicubic net through the points `pts` (by `u`, then `v`) at `ts`, smooth across the ends of
+/// each direction that is `closed`.
+fn closed_net(
+    pts: &[[f64; 3]],
+    ts: [&[f64]; 2],
+    closed: [bool; 2],
+) -> Option<scx_nurbs_surface::NurbsSurface<3>> {
+    let [(us, iu), (vs, iv)] = [run_on(ts[0], closed[0]), run_on(ts[1], closed[1])];
+    let wide = ts[1].len();
+    let data = iu
+        .iter()
+        .flat_map(|i| iv.iter().map(move |j| pts.get(i * wide + j).copied()))
+        .collect::<Option<Vec<_>>>()?;
+    let net = Net::new(us.len(), vs.len(), data).ok()?;
+    if closed == [false; 2] {
+        return scx_nurbs_surface::fit::interpolate(&net, &us, &vs, (3, 3)).ok();
+    }
+    // The averages of uniform parameters are the parameters, but for rounding: taken as they are,
+    // the domain's ends are knots and cutting there leaves no sliver.
+    let knots = |t: &[f64]| {
+        let n = t.len();
+        let mut k = vec![*t.first()?; 4];
+        k.extend_from_slice(t.get(2..n - 2)?);
+        k.extend([*t.last()?; 4]);
+        scx_nurbs::KnotVector::new(3, k).ok()
+    };
+    let fit =
+        scx_nurbs_surface::fit::interpolate_on(&net, &knots(&us)?, &knots(&vs)?, &us, &vs).ok()?;
+    let ends = |t: &[f64]| Some((*t.first()?, *t.last()?));
+    let ((u0, u1), (v0, v1)) = (ends(ts[0])?, ends(ts[1])?);
+    let over = Extent2d::from_corners(Point2::new(u0, v0), Point2::new(u1, v1))?;
+    fit.restrict(&over).ok()
+}
+
 /// The pin's `refit_surface`, checked at the grid's midpoints, then certified
 /// ([`certify_surface`], refined both ways while it asks and the grid can grow): the
 /// surface, or `None` where 65 samples a side do not come within `aim` at the checks. A
@@ -983,6 +1091,11 @@ fn refit_surface(
 ) -> Result<Option<Refit<Surface>>, MorphError> {
     let (lo, hi) = (dom.min(), dom.max());
     let (mut nu, mut nv) = (5, 5);
+    let closed = if map.keeps_closure() {
+        closes(src, dom)
+    } else {
+        [false; 2]
+    };
     let mut near = None;
     let mut passed = None;
     let grow = |n: usize, r: bool| {
@@ -996,8 +1109,16 @@ fn refit_surface(
         stop.check()?;
         let (us, vs) = (uniform(lo.x, hi.x, nu), uniform(lo.y, hi.y, nv));
         let mut pts = Vec::with_capacity(nu * nv);
-        for &u in &us {
-            for &v in &vs {
+        // A closed direction's last points are its first ones, so the net closes exactly.
+        let around = |i: usize, n: usize, closed: bool| if closed && i + 1 == n { 0 } else { i };
+        for i in 0..nu {
+            for j in 0..nv {
+                let (Some(&u), Some(&v)) = (
+                    us.get(around(i, nu, closed[0])),
+                    vs.get(around(j, nv, closed[1])),
+                ) else {
+                    return Err(MorphError::Defect(MorphDefect::Fit));
+                };
                 let p = src.point(Point2::new(u, v));
                 pts.push(
                     map.map_near(p, &mut near, budget, stop)?
@@ -1006,10 +1127,9 @@ fn refit_surface(
                 );
             }
         }
-        let net = Net::new(nu, nv, pts).map_err(|_| MorphError::Defect(MorphDefect::Fit))?;
-        let fit = scx_nurbs_surface::fit::interpolate(&net, &us, &vs, (3, 3))
-            .map_err(|_| MorphError::Defect(MorphDefect::Fit))?;
-        let fit = Surface::Nurbs(Arc::new(fit));
+        let fit =
+            closed_net(&pts, [&us, &vs], closed).ok_or(MorphError::Defect(MorphDefect::Fit))?;
+        let fit = Surface::Nurbs(Arc::new(fit).with_smooth_periods());
         let mut miss = |u: f64, v: f64, worst: &mut f64| -> Result<bool, MorphError> {
             let uv = Point2::new(u, v);
             let want = map.map_near(src.point(uv), &mut near, budget, stop)?;
@@ -1377,6 +1497,13 @@ fn refit_curve(
     stop: &Stop,
 ) -> Result<Option<Refit<Curve>>, MorphError> {
     let mut n = 9;
+    // A ring's image is a ring: its end meets its start smoothly.
+    let closed = map.keeps_closure()
+        && ends[0] == ends[1]
+        && src
+            .tangent_dir(over.min(), Approach::Above)
+            .zip(src.tangent_dir(over.max(), Approach::Below))
+            .is_some_and(|(a, b)| (a.as_vec() - b.as_vec()).length() <= CLOSED);
     let mut near = None;
     let mut passed = None;
     loop {
@@ -1391,7 +1518,12 @@ fn refit_curve(
             };
             pts.push(p.to_vec().to_array());
         }
-        let fit = scx_nurbs::fit::interpolate(&pts, &ts, 3, &End::Point, &End::Point)
+        let fit = if closed {
+            scx_nurbs::fit::interpolate_closed(&pts, &ts, 3, None, 2)
+        } else {
+            scx_nurbs::fit::interpolate(&pts, &ts, 3, &End::Point, &End::Point)
+        };
+        let fit = fit
             .ok()
             .and_then(|s| s.into_curve().ok())
             .ok_or(MorphError::Defect(MorphDefect::Fit))?;
@@ -1432,6 +1564,44 @@ fn refit_curve(
         n = ((n - 1) * 2 + 1).min(map.most_samples());
     }
 }
+
+/// By how much `fit`'s miss of `src`'s image passes `known`: read at [`PEAK_STEPS`] places in each
+/// knot span and widened by [`PEAK_MARGIN`], as the end spans' error peaks off their middle,
+/// where the fit is checked. Sampled, like the miss it corrects.
+fn peak_past(
+    src: &Curve,
+    over: Extent1d,
+    (fit, knots): (&Curve, &[f64]),
+    known: f64,
+    map: &impl Moves,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<f64, MorphError> {
+    let mut knots: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|t| over.min() <= *t && *t <= over.max())
+        .collect();
+    knots.dedup();
+    let (mut near, mut worst) = (None, 0.0f64);
+    for w in knots.windows(2) {
+        let [a, b] = w else { continue };
+        stop.check()?;
+        for k in 1..PEAK_STEPS {
+            let t = a + (b - a) * f64::from(k) / f64::from(PEAK_STEPS);
+            let want = map.map_near(src.point(t), &mut near, budget, stop)?;
+            worst = worst.max(fit.point(t).distance(want));
+        }
+    }
+    Ok((worst * PEAK_MARGIN - known).max(0.0))
+}
+
+/// Steps [`peak_past`] reads a knot span in. The first and last spans take in two of the fit's
+/// points' steps, so their error may peak twice: between two of 32 places such a peak falls by 0.5%
+/// at most, well inside [`PEAK_MARGIN`].
+const PEAK_STEPS: u32 = 32;
+/// What [`peak_past`] widens a read peak by.
+const PEAK_MARGIN: f64 = 1.05;
 
 /// A record of `mm` certified by interval enclosure (the pcurve gap proved within it on a
 /// fit proved within its aim), joined with the basis of the bound it grew from.
@@ -1847,6 +2017,8 @@ pub(crate) fn moved(
                     certified(mm, u.record().bound.as_ref().map(|r| r.basis))?
                 }
                 _ => {
+                    // A gap only read at samples may peak between them.
+                    let cur = cur.max(gap * PEAK_MARGIN);
                     if let Some(r) = reach.get_mut(i) {
                         *r = r.max(cur);
                     }
@@ -1870,7 +2042,21 @@ pub(crate) fn moved(
             let eid = u.edge().id();
             let i = eid.index();
             let old = u.edge().accuracy().map_or(zone, |r| r.acc.length().mm());
-            let r = miss.get(i).copied().unwrap_or(0.0) + old.max(zone);
+            let mut r = miss.get(i).copied().unwrap_or(0.0) + old.max(zone);
+            if let (Some(Some(fit @ Curve::Nurbs(net))), EdgeShape::Curve { curve, interval }) =
+                (curves.get(i), &u.edge().geometry().shape)
+                && miss.get(i).is_some_and(|m| *m > 0.0)
+            {
+                r += peak_past(
+                    curve,
+                    *interval,
+                    (fit, net.knots()),
+                    r,
+                    map,
+                    &mut budget,
+                    cx.stop,
+                )?;
+            }
             within = within.max(r);
             fitted.push(eid);
             if let (Some(most), Some(sure)) = (reach.get_mut(i), sure.get_mut(i)) {
@@ -2056,6 +2242,7 @@ impl scx_brep::Located for MorphRefusal {
             Self::NoFace { face }
             | Self::NoDomain { face }
             | Self::NotOnBody { face }
+            | Self::Creased { face }
             | Self::FaceFit { face } => face.loci(),
             Self::Tears { edge } | Self::EdgeFit { edge } => edge.loci(),
             Self::Gap { face, edge } => [face.loci(), edge.loci()].concat(),

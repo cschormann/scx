@@ -2,7 +2,7 @@
 //! Smooth laws of one variable ([`Law`]): a formula in `u` built from numbers, `+ - * /`,
 //! powers and the smooth elementary functions, which can be evaluated with its first three
 //! derivatives enclosed over an interval of `u` ([`Law::jet`]). A twist's angle follows one
-//! along its length ([`crate::deform::TwistMap`]); the proofs that bound a fitted face's
+//! along its length ([`crate::space::twist::TwistMap`]); the proofs that bound a fitted face's
 //! distance from the twisted one need those enclosures.
 //!
 //! Everything here is enclosed with outward rounding and no trust in the platform's `exp`,
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use scx_num::fmath as det;
 use scx_num::interval::Ivl;
 
-use crate::sin_cos_over as sin_cos_certified;
+use crate::space::sin_cos_over as sin_cos_certified;
 
 /// How smoothly a law's ends meet the constant before and after it: through the same value
 /// only, with the same slope too, or with the same slope and curvature.
@@ -310,7 +310,7 @@ fn powi_ivl(x: Ivl, n: i32) -> Option<Ivl> {
         return Some(Ivl::from(1.0));
     }
     let m = n.unsigned_abs();
-    let pos = if m % 2 == 0 {
+    let pos = if m.is_multiple_of(2) {
         let (lo, hi) = (powi_point(x.mig(), m), powi_point(x.mag(), m));
         Ivl::new(lo.lo.max(0.0), hi.hi)
     } else {

@@ -30,13 +30,13 @@
 //! `1e-14` relative to the displacement that covers the float rounding of the coefficients at
 //! span joins.
 
-use scx_deform::space::{Box3, Hessian3, Jacobian3, JetEnclosure, SecondJetEnclosure};
-use scx_deform::{MapFault, SpaceMap};
+use crate::space::{Box3, Hessian3, Jacobian3, JetEnclosure, SecondJetEnclosure};
+use crate::space::{MapFault, SpaceMap};
 use scx_num::interval::{Ivl, round_up};
 use scx_num::math::Affine;
 use scx_num::vector3d::Point3;
 
-use crate::Result;
+use crate::space::Result;
 
 const OP: &str = "lattice_deform";
 /// How many boxes a fold check may look at before a body is deformed.
@@ -358,21 +358,6 @@ fn didx_of(axes: &[usize]) -> usize {
     DIDX[o[0]][o[1]][o[2]]
 }
 
-/// The version of a lattice's displacements: a fresh number from this counter whenever a
-/// lattice is made or a control point moves, so a memo keyed by it never outlives the values.
-static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-fn next_version() -> u64 {
-    VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-type Jet2 = Option<([[Ivl; 3]; 3], Ivl3)>;
-std::thread_local! {
-    /// A one-entry memo of [`LatticeMap::jet2_tight`] per thread (the kernel asks for the
-    /// first and the second jet of the same cell back to back, and with faces refitted on
-    /// several threads each thread works its own cells): `(lattice version, box, answer)`.
-    static JET_MEMO: std::cell::Cell<Option<(u64, Box3, Jet2)>> = const { std::cell::Cell::new(None) };
-}
-
 // ---------------------------------------------------------------------------------------------
 // The lattice map
 // ---------------------------------------------------------------------------------------------
@@ -398,8 +383,6 @@ pub struct LatticeMap {
     /// Third-derivative control nets of the displacement, built on first use (cleared when a
     /// control point moves). See [`LatticeMap::third_net_hull`].
     nets3: std::sync::OnceLock<Vec<DerivNet>>,
-    /// See [`next_version`].
-    version: u64,
 }
 
 /// The control net of one partial derivative `∂^(ox+oy+oz) D / ∂x^ox ∂y^oy ∂z^oz` of the
@@ -472,7 +455,6 @@ impl LatticeMap {
             axes,
             disp: vec![[0.0; 3]; n],
             nets3: std::sync::OnceLock::new(),
-            version: next_version(),
         })
     }
 
@@ -620,7 +602,6 @@ impl LatticeMap {
             axes,
             disp,
             nets3: std::sync::OnceLock::new(),
-            version: next_version(),
         })
     }
 
@@ -640,7 +621,6 @@ impl LatticeMap {
         };
         *d = [p[0] - r[0], p[1] - r[1], p[2] - r[2]];
         self.nets3 = std::sync::OnceLock::new();
-        self.version = next_version();
     }
 
     /// Moves control point `(i, j, k)` by `by` from where it is; one that is not there is left.
@@ -975,14 +955,7 @@ impl LatticeMap {
         if !self.axes.iter().all(|a| a.degree >= 3) {
             return None;
         }
-        if let Some((v, mb, r)) = JET_MEMO.get() {
-            if v == self.version && mb == b {
-                return r;
-            }
-        }
-        let r = self.jet2_tight_uncached(b);
-        JET_MEMO.set(Some((self.version, b, r)));
-        r
+        self.jet2_tight_uncached(b)
     }
 
     #[allow(clippy::indexing_slicing)] // the indices run over the 3 axes
@@ -1332,6 +1305,20 @@ fn to_box3(v: [Ivl; 3], widen: f64) -> Box3 {
 }
 
 impl SpaceMap for LatticeMap {
+    fn check(&self, _points: &[Point3]) -> Result<()> {
+        match self.certify_no_fold(self.bounds(), FOLD_BOXES) {
+            FoldCheck::Proved { .. } => Ok(()),
+            FoldCheck::Folds { .. } => Err(MapFault::new(
+                "lattice",
+                "the lattice folds space (det J <= 0)",
+            )),
+            FoldCheck::Undecided { .. } => Err(MapFault::new(
+                "lattice",
+                "could not prove the lattice free of folds (det J > 0)",
+            )),
+        }
+    }
+
     fn map_point(&self, p: Point3) -> Result<Point3> {
         let q = self.eval([p.x, p.y, p.z]);
         if q.iter().all(|x| x.is_finite()) {
@@ -1343,9 +1330,7 @@ impl SpaceMap for LatticeMap {
 
     #[allow(clippy::indexing_slicing)] // the indices run over the 3 axes
     fn enclose_box(&self, p_box: Box3) -> Option<Box3> {
-        let Some(d) = self.derivs(p_box, 0) else {
-            return None;
-        };
+        let d = self.derivs(p_box, 0)?;
         let v = d[0];
         let s = self.slack();
         let out: [Ivl; 3] = std::array::from_fn(|r| Ivl::checked(p_box[r].0, p_box[r].1) + v[r]);
@@ -1354,13 +1339,10 @@ impl SpaceMap for LatticeMap {
 
     fn enclose_jet(&self, p_box: Box3) -> Option<JetEnclosure> {
         // Mean value theorem on the convex box: Φ(P) - Φ(m) ∈ J(box) · (P - m).
-        let Some(jd) = self
+        let jd = self
             .jet2_tight(p_box)
             .map(|(j, _)| j)
-            .or_else(|| self.jac_tight(p_box))
-        else {
-            return None;
-        };
+            .or_else(|| self.jac_tight(p_box))?;
         let s = self.slack();
         let slack: Box3 = [(-s, s); 3];
         Some((Self::jacobian3(jd, 0.0), slack))
@@ -1382,12 +1364,8 @@ impl SpaceMap for LatticeMap {
         let (jd, hd) = if let Some(jh) = self.jet2_tight(p_box) {
             jh
         } else {
-            let Some((_, _, hd)) = self.enclose_all(p_box, true) else {
-                return None;
-            };
-            let Some(jd) = self.jac_tight(p_box) else {
-                return None;
-            };
+            let (_, _, hd) = self.enclose_all(p_box, true)?;
+            let jd = self.jac_tight(p_box)?;
             (jd, hd)
         };
         let hess: Hessian3 = std::array::from_fn(|r| {

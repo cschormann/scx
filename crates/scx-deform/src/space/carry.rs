@@ -8,12 +8,12 @@
 //! is then tilted the least way that takes that direction exactly where the map takes the
 //! surface it is the normal of, so the body stays seated on the deformed surface.
 
-use scx_deform::space::Jacobian3;
-use scx_deform::{MapFault, SpaceMap};
+use crate::space::Jacobian3;
+use crate::space::{MapFault, SpaceMap};
 use scx_num::math::Affine;
 use scx_num::vector3d::Point3;
 
-use crate::{Result, motion};
+use crate::space::{Result, motion};
 
 const OP: &str = "deform::carry";
 

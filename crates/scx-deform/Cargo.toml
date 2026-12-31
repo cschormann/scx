@@ -1,7 +1,7 @@
 # Written for solidcorex.
 [package]
 name = "scx-deform"
-description = "Deformations of bodies by closed-form maps: bend, twist and unbend"
+description = "Deformations of bodies by maps of space: bend, twist, unbend, taper and lattice"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -25,6 +25,8 @@ scx-nurbs-surface = { path = "../scx-nurbs-surface", version = "=0.8.0" }
 scx-surface = { path = "../scx-surface", version = "=0.8.0" }
 
 [dev-dependencies]
+# Splits the faces a limited map creases, as a caller does.
+scx-boolean = { path = "../scx-boolean" }
 # The truths: closed-form volume and area through scx-mass, the contract through scx-check.
 scx-check = { path = "../scx-check" }
 scx-mass = { path = "../scx-mass" }

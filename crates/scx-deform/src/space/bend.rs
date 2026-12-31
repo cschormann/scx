@@ -32,10 +32,10 @@
 //! planes on every face. A face that crosses one has an image no smooth fit follows; the caller
 //! splits the body's faces at the planes first ([`BendMap::cut_planes`]).
 //! Each face then lies in one of three pieces, before, within or after the bend, and is mapped
-//! by that piece's own smooth map ([`SpaceMap::pieces`]), as a twist's faces are.
+//! by that piece's own smooth map, as a twist's faces are.
 
-use scx_deform::space::{Box3, Hessian3, JetEnclosure, SecondJetEnclosure};
-use scx_deform::{MapFault, SpaceMap};
+use crate::space::{Box3, Hessian3, JetEnclosure, SecondJetEnclosure};
+use crate::space::{MapFault, SpaceMap};
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::interval::Ivl;
@@ -44,22 +44,19 @@ use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Bend, Plane, Surface, Uv, VolumeMap};
 
-use crate::sin_cos_over as sin_cos_certified;
-use crate::twist::CutPlane;
-use crate::{Result, SLACK, motion, plain_image, square_at};
+use crate::space::sin_cos_over as sin_cos_certified;
+use crate::space::{Result, SLACK, motion, plain_image, square_at, square_plane};
 
 const OP: &str = "deform::bend";
 
 /// Largest radius or coordinate the bend takes (mm).
 const MAX_EXTENT: f64 = 1e7;
 
-/// The bend of space round an axis (module docs).
+/// A [`Bend`] that may start and end at planes square to the part (module docs).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BendMap {
-    origin: [f64; 3],
-    /// Columns of the frame: `t` (along the part), `n` (towards the axis), `a` (the axis).
-    basis: [[f64; 3]; 3],
-    radius: f64,
+    /// The bend without its limits: `a` is its frame's z, `n` runs against its x and `t` is its y.
+    bend: Bend,
     /// Where the bend starts along the part (`s`, at most 0); `None`: it bends all the way.
     start: Option<f64>,
     /// Where the bend ends along the part (`s`, at least 0); `None`: it bends all the way.
@@ -163,6 +160,18 @@ pub const PARALLEL_TO_ROUNDING: f64 = 1e-12;
 /// The nearest the bend axis may come to the neutral plane (mm) in [`BendMap::round_axis`].
 const LEAST_RADIUS: f64 = 1e-9;
 
+impl From<Bend> for BendMap {
+    /// `bend` with no limits.
+    fn from(bend: Bend) -> Self {
+        Self {
+            bend,
+            start: None,
+            end: None,
+            piece: Piece::Whole,
+        }
+    }
+}
+
 impl BendMap {
     /// The bend round the axis line through `axis_origin` along `axis_dir` that keeps lengths on
     /// `neutral`. The neutral radius is the axis's distance from the neutral plane, the bend goes
@@ -243,7 +252,9 @@ impl BendMap {
     /// A point of the line that stays put, on the neutral plane.
     #[must_use]
     pub fn origin(&self) -> [f64; 3] {
-        self.origin
+        let (f, r) = (self.bend.frame(), self.radius());
+        let p = f.origin() + f.x().as_vec() * r;
+        [p.x, p.y, p.z]
     }
 
     /// The neutral plane's unit normal, pointing towards the bend axis.
@@ -288,16 +299,13 @@ impl BendMap {
                 "the bend axis is square to the neutral plane: it must lie along the plane",
             )
         })?;
-        let t = cross(n, a);
-        let basis = [[t[0], n[0], a[0]], [t[1], n[1], a[1]], [t[2], n[2], a[2]]];
-        Ok(Self {
-            origin,
-            basis,
-            radius,
-            start: None,
-            end: None,
-            piece: Piece::Whole,
-        })
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        let axis = combine(&[(1.0, origin), (radius, n)]);
+        // z the axis, x from it to the neutral plane, so y is the way along the part.
+        Frame::new(v(axis).to_point(), v(a), -v(n))
+            .and_then(|f| Bend::new(f, Length::from_mm(radius)).ok())
+            .map(Self::from)
+            .ok_or(MapFault::new(OP, "the bend's plane and axis give no frame"))
     }
 
     /// This bend limited to the slab between `limits` (none, one or two; [`Limit`]), each
@@ -366,7 +374,7 @@ impl BendMap {
             };
             places.push(self.local(at)[0]);
         }
-        let reach = places.iter().fold(self.radius, |m, s| m.max(s.abs()));
+        let reach = places.iter().fold(self.radius(), |m, s| m.max(s.abs()));
         let floor = 1e-9 * (1.0 + reach);
         let (start, end) = match places[..] {
             [] => return Ok(self),
@@ -410,9 +418,9 @@ impl BendMap {
 
     /// The planes square to the part's direction where a limited bend starts and ends that cut
     /// a body inside the box `lo`..`hi`: those the box reaches past on both sides by more than
-    /// rounding. Each reaches past the box.
+    /// rounding.
     #[must_use]
-    pub fn cut_planes(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<CutPlane> {
+    pub fn cut_planes(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<Plane> {
         let (mut s_lo, mut s_hi, mut reach) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
         for corner in 0..8_u32 {
             let pick = |d: u32, l: f64, h: f64| if corner >> d & 1 == 0 { l } else { h };
@@ -424,23 +432,23 @@ impl BendMap {
             let s = self.local(c)[0];
             s_lo = s_lo.min(s);
             s_hi = s_hi.max(s);
-            reach = reach.max(norm(combine(&[(1.0, c), (-1.0, self.origin)])));
+            reach = reach.max(norm(combine(&[(1.0, c), (-1.0, self.origin())])));
         }
         if !(s_lo.is_finite() && s_hi.is_finite() && reach.is_finite()) {
             return Vec::new();
         }
         let gap = 1e-9 * (1.0 + reach);
-        let half = 2.0 * reach + 1.0;
         let t = self.col(0);
         [self.start, self.end]
             .into_iter()
             .flatten()
             .filter(|&s| s_lo < s - gap && s_hi > s + gap)
-            .map(|s| CutPlane {
-                origin: combine(&[(1.0, self.origin), (s, t)]),
-                u_axis: self.col(1),
-                v_axis: self.col(2),
-                domain: [-half, half],
+            .filter_map(|s| {
+                square_plane(
+                    combine(&[(1.0, self.origin()), (s, t)]),
+                    self.col(1),
+                    self.col(2),
+                )
             })
             .collect()
     }
@@ -480,7 +488,7 @@ impl BendMap {
         let [s, d, w] = l;
         match self.rigid_at(self.piece_at(s)) {
             Some(at) => {
-                let along = self.turn_vector(at / self.radius, self.col(0));
+                let along = self.turn_vector(at / self.radius(), self.col(0));
                 combine(&[(1.0, self.bend_local([at, d, w])), (s - at, along)])
             }
             None => self.bend_local(l),
@@ -510,7 +518,7 @@ impl BendMap {
     /// The image of the local box `x` of one piece's slab, as local components about the
     /// origin, enclosed.
     fn piece_image(&self, piece: Piece, x: &[Ivl; 3]) -> [Ivl; 3] {
-        let r = Ivl::from(self.radius);
+        let r = Ivl::from(self.radius());
         if let Some(at) = self.rigid_at(piece) {
             let (sn, cs) = sin_cos_certified(Ivl::from(at) / r);
             let u = x[0] - Ivl::from(at);
@@ -527,7 +535,7 @@ impl BendMap {
     /// The local Jacobian of one piece over the local box `x` of its slab.
     fn piece_jacobian(&self, piece: Piece, x: &[Ivl; 3]) -> [[Ivl; 3]; 3] {
         if let Some(at) = self.rigid_at(piece) {
-            let (sn, cs) = sin_cos_certified(Ivl::from(at) / Ivl::from(self.radius));
+            let (sn, cs) = sin_cos_certified(Ivl::from(at) / Ivl::from(self.radius()));
             let (z, one) = (Ivl::from(0.0), Ivl::from(1.0));
             return [[cs, z - sn, z], [sn, cs, z], [z, z, one]];
         }
@@ -547,21 +555,33 @@ impl BendMap {
     /// The neutral radius.
     #[must_use]
     pub fn radius(&self) -> f64 {
-        self.radius
+        self.bend.neutral().mm()
     }
 
     /// Column `c` of the frame (0 `t`, 1 `n`, 2 `a`).
     fn col(&self, c: usize) -> [f64; 3] {
-        self.basis.map(|row| row.get(c).copied().unwrap_or(0.0))
+        let f = self.bend.frame();
+        let v = match c {
+            0 => f.y().as_vec(),
+            1 => -f.x().as_vec(),
+            _ => f.z().as_vec(),
+        };
+        [v.x, v.y, v.z]
+    }
+
+    /// The frame by rows: `t`, `n` and `a` are its columns.
+    fn basis(&self) -> [[f64; 3]; 3] {
+        let (t, n, a) = (self.col(0), self.col(1), self.col(2));
+        [0, 1, 2].map(|i| [t, n, a].map(|v| v.get(i).copied().unwrap_or(0.0)))
     }
 
     /// The local coordinates `(s, d, w)` of `p`.
     #[must_use]
     pub fn local(&self, p: [f64; 3]) -> [f64; 3] {
         let q = [
-            p[0] - self.origin[0],
-            p[1] - self.origin[1],
-            p[2] - self.origin[2],
+            p[0] - self.origin()[0],
+            p[1] - self.origin()[1],
+            p[2] - self.origin()[2],
         ];
         [
             dot(q, self.col(0)),
@@ -579,7 +599,7 @@ impl BendMap {
             return None;
         }
         let [(x0, x1), (y0, y1), (z0, z1)] = b;
-        let [ox, oy, oz] = self.origin;
+        let [ox, oy, oz] = self.origin();
         let q = [
             Ivl::new(x0, x1) - Ivl::from(ox),
             Ivl::new(y0, y1) - Ivl::from(oy),
@@ -593,20 +613,20 @@ impl BendMap {
 
     /// `(sin phi, cos phi, rho)` over local coordinates `x`.
     fn parts(&self, x: &[Ivl; 3]) -> (Ivl, Ivl, Ivl) {
-        let r = Ivl::from(self.radius);
+        let r = Ivl::from(self.radius());
         let (s, c) = sin_cos_certified(x[0] / r);
         (s, c, r - x[1])
     }
 
     /// World vector of local components `v` (enclosed).
     fn world(&self, v: [Ivl; 3]) -> [Ivl; 3] {
-        self.basis
+        self.basis()
             .map(|[b0, b1, b2]| v[0] * Ivl::from(b0) + v[1] * Ivl::from(b1) + v[2] * Ivl::from(b2))
     }
 
     /// The local Jacobian (rows: the image's `t`, `n`, `a` components; columns: `s`, `d`, `w`).
     fn local_jacobian(&self, s: Ivl, c: Ivl, rho: Ivl) -> [[Ivl; 3]; 3] {
-        let r = Ivl::from(self.radius);
+        let r = Ivl::from(self.radius());
         let (z, one) = (Ivl::from(0.0), Ivl::from(1.0));
         [[rho * c / r, z - s, z], [rho * s / r, c, z], [z, z, one]]
     }
@@ -615,7 +635,7 @@ impl BendMap {
     fn in_world(&self, m: &[[Ivl; 3]; 3]) -> [[Ivl; 3]; 3] {
         let b = |i: usize, p: usize| {
             Ivl::from(
-                self.basis
+                self.basis()
                     .get(i)
                     .and_then(|row| row.get(p))
                     .copied()
@@ -637,11 +657,23 @@ impl BendMap {
 }
 
 impl SpaceMap for BendMap {
+    fn creases(&self, over: Box3) -> Vec<Plane> {
+        self.cut_planes(over.map(|(lo, _)| lo), over.map(|(_, hi)| hi))
+    }
+
+    fn closed_form(&self) -> Option<VolumeMap> {
+        (!self.is_limited()).then_some(VolumeMap::Bend(self.bend))
+    }
+
+    fn check(&self, points: &[Point3]) -> Result<()> {
+        check_turn(self, points.iter().map(|p| [p.x, p.y, p.z]))
+    }
+
     fn map_point(&self, p: Point3) -> Result<Point3> {
         let l = self.local([p.x, p.y, p.z]);
         // Only the bending slab must stay this side of the axis: the rest moves rigidly.
         if self.rigid_at(self.piece_at(l[0])).is_none() {
-            let rho = self.radius - l[1];
+            let rho = self.radius() - l[1];
             if rho.is_nan() || rho <= 0.0 {
                 return Err(MapFault::new(
                     OP,
@@ -660,9 +692,7 @@ impl SpaceMap for BendMap {
     /// Over a box that crosses a plane the bend starts or ends at, the hull of each piece's
     /// image of its part of the box.
     fn enclose_box(&self, p_box: Box3) -> Option<Box3> {
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
+        let x = self.local_box(p_box)?;
         let mut hull: Option<[Ivl; 3]> = None;
         for (piece, s) in self.slabs(x[0]) {
             let v = self.piece_image(piece, &[s, x[1], x[2]]);
@@ -671,11 +701,9 @@ impl SpaceMap for BendMap {
                 None => v,
             });
         }
-        let Some(v) = hull else {
-            return None;
-        };
+        let v = hull?;
         let v = self.world(v);
-        let [o0, o1, o2] = self.origin;
+        let [o0, o1, o2] = self.origin();
         let [v0, v1, v2] = v;
         let out = [
             pair(Ivl::from(o0) + v0),
@@ -691,9 +719,7 @@ impl SpaceMap for BendMap {
     /// Jacobians: the map is continuous and smooth piece by piece, so the hull still encloses
     /// every difference quotient.
     fn enclose_jet(&self, p_box: Box3) -> Option<JetEnclosure> {
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
+        let x = self.local_box(p_box)?;
         let mut hull: Option<[[Ivl; 3]; 3]> = None;
         for (piece, s) in self.slabs(x[0]) {
             let m = self.piece_jacobian(piece, &[s, x[1], x[2]]);
@@ -710,9 +736,7 @@ impl SpaceMap for BendMap {
                 None => m,
             });
         }
-        let Some(local) = hull else {
-            return None;
-        };
+        let local = hull?;
         let j = self.in_world(&local).map(|row| row.map(pair));
         if !j
             .iter()
@@ -726,12 +750,8 @@ impl SpaceMap for BendMap {
     }
 
     fn enclose_second_jet(&self, p_box: Box3) -> Option<SecondJetEnclosure> {
-        let Some((j, _)) = self.enclose_jet(p_box) else {
-            return None;
-        };
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
+        let (j, _) = self.enclose_jet(p_box)?;
+        let x = self.local_box(p_box)?;
         // Across a plane the bend starts or ends at, the curvature jumps: no second jet. A
         // rigid piece has none but zero.
         match self.single_piece(&x) {
@@ -742,7 +762,7 @@ impl SpaceMap for BendMap {
             Some(_) => {}
         }
         let (s, c, rho) = self.parts(&x);
-        let r = Ivl::from(self.radius);
+        let r = Ivl::from(self.radius());
         let r2 = r * r;
         let z = Ivl::from(0.0);
         // Local Hessians of the image's `t` and `n` components over (s, d, w); `a`'s is zero.
@@ -751,7 +771,7 @@ impl SpaceMap for BendMap {
         let local = [(z - rho * s / r2, z - c / r), (rho * c / r2, z - s / r)];
         let b = |i: usize, p: usize| {
             Ivl::from(
-                self.basis
+                self.basis()
                     .get(i)
                     .and_then(|row| row.get(p))
                     .copied()
@@ -800,7 +820,7 @@ impl SpaceMap for BendMap {
 
     /// A plane square to the part's length turns with its slice.
     fn affine_on(&self, plane: &Plane) -> Option<Affine> {
-        let s = square_at(plane, self.origin, self.col(0))?;
+        let s = square_at(plane, self.origin(), self.col(0))?;
         Some(self.slice(self.held(s)))
     }
 
@@ -809,11 +829,11 @@ impl SpaceMap for BendMap {
         let [s, d, _] = self.local_box(over)?;
         if s.lo < self.start.unwrap_or(f64::NEG_INFINITY) - SLACK
             || s.hi > self.end.unwrap_or(f64::INFINITY) + SLACK
-            || d.hi >= self.radius
+            || d.hi >= self.radius()
         {
             return None;
         }
-        plain_image(&self.steady()?, surface, near)
+        plain_image(&VolumeMap::Bend(self.bend), surface, near)
     }
 }
 
@@ -830,12 +850,12 @@ impl BendMap {
     /// The bent point of local coordinates `l`.
     fn bend_local(&self, [s, d, w]: [f64; 3]) -> [f64; 3] {
         let (t, n, a) = (self.col(0), self.col(1), self.col(2));
-        let rho = self.radius - d;
-        let phi = s / self.radius;
+        let rho = self.radius() - d;
+        let phi = s / self.radius();
         combine(&[
-            (1.0, self.origin),
+            (1.0, self.origin()),
             (rho * fmath::sin(phi), t),
-            (self.radius - rho * fmath::cos(phi), n),
+            (self.radius() - rho * fmath::cos(phi), n),
             (w, a),
         ])
     }
@@ -858,27 +878,18 @@ impl BendMap {
     /// The motion of the slice square to the part at `s`.
     fn slice(&self, s: f64) -> Affine {
         let (t, n, a) = (self.col(0), self.col(1), self.col(2));
-        let (sin, cos) = fmath::sin_cos(s / self.radius);
-        let from = combine(&[(1.0, self.origin), (s, t)]);
+        let (sin, cos) = fmath::sin_cos(s / self.radius());
+        let from = combine(&[(1.0, self.origin()), (s, t)]);
         motion(from, self.mapped([s, 0.0, 0.0]), |v| {
             let (x, y, z) = (dot(v, t), dot(v, n), dot(v, a));
             combine(&[(x * cos - y * sin, t), (x * sin + y * cos, n), (z, a)])
         })
     }
 
-    /// The bend without its limits, as scx's own map: about its axis, the neutral plane its
-    /// neutral layer.
+    /// The bend without its limits.
     #[must_use]
-    pub fn steady(&self) -> Option<VolumeMap> {
-        let (t, n, a) = (self.col(0), self.col(1), self.col(2));
-        let axis = combine(&[(1.0, self.origin), (self.radius, n)]);
-        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-        // z the axis, x from it to the neutral plane, so y is the way along the part.
-        let frame = Frame::new(v(axis).to_point(), v(a), -v(n))?;
-        debug_assert!(frame.y().as_vec().dot(v(t)) > 0.0, "a right-handed bend");
-        Bend::new(frame, Length::from_mm(self.radius))
-            .ok()
-            .map(VolumeMap::Bend)
+    pub const fn steady(&self) -> &Bend {
+        &self.bend
     }
 
     /// Whether the bend has a limit.

@@ -21,24 +21,23 @@
 //! `s t`, so the map is one to one while both scales stay above zero, which
 //! [`TaperMap::with_law`] checks along the whole taper. It does not keep volumes.
 //!
-//! As for a twist ([`crate::deform::TwistMap`]), the clamp creases the image at the planes
+//! As for a twist ([`crate::space::twist::TwistMap`]), the clamp creases the image at the planes
 //! `z = 0` and `z = L` where the law's slope is not zero; the caller splits the body's faces
 //! there first (`solidcore_ops::taper`), and each face is mapped by its piece's smooth map
-//! ([`SpaceMap::pieces`]).
+//!.
 
 use std::sync::Arc;
 
-use scx_deform::space::{Box3, Hessian3, JetEnclosure, SecondJetEnclosure};
-use scx_deform::{MapFault, SpaceMap};
+use crate::space::{Box3, Hessian3, JetEnclosure, SecondJetEnclosure};
+use crate::space::{MapFault, SpaceMap};
 use scx_num::interval::Ivl;
 use scx_num::math::Affine;
 use scx_num::vector3d::Point3;
 use scx_surface::Plane;
 
-use crate::bend::PARALLEL_TO_ROUNDING;
-use crate::law::Law;
-use crate::twist::CutPlane;
-use crate::{Result, SLACK, motion, square_at};
+use crate::space::bend::PARALLEL_TO_ROUNDING;
+use crate::space::law::Law;
+use crate::space::{Result, SLACK, motion, square_at, square_plane};
 
 const OP: &str = "deform::taper";
 
@@ -283,9 +282,9 @@ impl TaperMap {
 
     /// The planes square to the axis where the taper's rate jumps (its start and its end) that
     /// cut a body inside the box `lo`..`hi`: those the box reaches past on both sides by more
-    /// than rounding. Each reaches past the box.
+    /// than rounding.
     #[must_use]
-    pub fn cut_planes(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<CutPlane> {
+    pub fn cut_planes(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<Plane> {
         let (mut z_lo, mut z_hi, mut reach) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
         for corner in 0..8_u32 {
             let pick = |d: u32, l: f64, h: f64| if corner >> d & 1 == 0 { l } else { h };
@@ -303,16 +302,16 @@ impl TaperMap {
             return Vec::new();
         }
         let gap = 1e-9 * (1.0 + reach);
-        let half = 2.0 * reach + 1.0;
         let a = self.col(2);
         [0.0, self.length]
             .into_iter()
             .filter(|&z| z_lo < z - gap && z_hi > z + gap)
-            .map(|z| CutPlane {
-                origin: combine(&[(1.0, self.origin), (z, a)]),
-                u_axis: self.col(0),
-                v_axis: self.col(1),
-                domain: [-half, half],
+            .filter_map(|z| {
+                square_plane(
+                    combine(&[(1.0, self.origin), (z, a)]),
+                    self.col(0),
+                    self.col(1),
+                )
             })
             .collect()
     }
@@ -505,6 +504,10 @@ impl TaperMap {
 }
 
 impl SpaceMap for TaperMap {
+    fn creases(&self, over: Box3) -> Vec<Plane> {
+        self.cut_planes(over.map(|(lo, _)| lo), over.map(|(_, hi)| hi))
+    }
+
     fn map_point(&self, p: Point3) -> Result<Point3> {
         let out = self.tapered([p.x, p.y, p.z]);
         if !out.iter().all(|c| c.is_finite()) {
@@ -514,12 +517,8 @@ impl SpaceMap for TaperMap {
     }
 
     fn enclose_box(&self, p_box: Box3) -> Option<Box3> {
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
-        let Some([(s, _), (t, _)]) = self.scale_rates(x[2]) else {
-            return None;
-        };
+        let x = self.local_box(p_box)?;
+        let [(s, _), (t, _)] = self.scale_rates(x[2])?;
         let v = self.world([s * x[0], t * x[1], x[2]]);
         let [o0, o1, o2] = self.origin;
         let out = [
@@ -531,12 +530,8 @@ impl SpaceMap for TaperMap {
     }
 
     fn enclose_jet(&self, p_box: Box3) -> Option<JetEnclosure> {
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
-        let Some([(s, k), (t, kt)]) = self.scale_rates(x[2]) else {
-            return None;
-        };
+        let x = self.local_box(p_box)?;
+        let [(s, k), (t, kt)] = self.scale_rates(x[2])?;
         let (z, one) = (Ivl::from(0.0), Ivl::from(1.0));
         // Rows: the image's `e1`, `e2`, `a` components; columns: `x`, `y`, `z`.
         let local = [[s, z, k * x[0]], [z, t, kt * x[1]], [z, z, one]];
@@ -549,15 +544,9 @@ impl SpaceMap for TaperMap {
     }
 
     fn enclose_second_jet(&self, p_box: Box3) -> Option<SecondJetEnclosure> {
-        let Some((j, _)) = self.enclose_jet(p_box) else {
-            return None;
-        };
-        let Some(x) = self.local_box(p_box) else {
-            return None;
-        };
-        let Some([[k1, k2, _], [t1, t2, _]]) = self.smooth_parts(&x) else {
-            return None;
-        };
+        let (j, _) = self.enclose_jet(p_box)?;
+        let x = self.local_box(p_box)?;
+        let [[k1, k2, _], [t1, t2, _]] = self.smooth_parts(&x)?;
         let z = Ivl::from(0.0);
         // Local second derivatives of the image's `e1` and `e2` components (the `a`
         // component's are zero): only their `xz`, `yz` and `zz` entries are not zero:

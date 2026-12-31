@@ -364,6 +364,7 @@ name = "scx-deform"
 version = "0.8.0"
 dependencies = [
  "scx-algo",
+ "scx-boolean",
  "scx-brep",
  "scx-check",
  "scx-curve",
@@ -1036,21 +1037,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scx-space"
-version = "0.8.0"
-dependencies = [
- "scx-boolean",
- "scx-brep",
- "scx-check",
- "scx-deform",
- "scx-make",
- "scx-mass",
- "scx-num",
- "scx-surface",
- "scx-testkit",
-]
-
-[[package]]
 name = "scx-ssi"
 version = "0.8.0"
 dependencies = [
@@ -1237,6 +1223,20 @@ name = "scx-threads"
 version = "0.8.0"
 dependencies = [
  "scx-num",
+]
+
+[[package]]
+name = "scx-warp"
+version = "0.8.0"
+dependencies = [
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-deform",
+ "scx-mass",
+ "scx-num",
+ "scx-surface",
+ "scx-testkit",
 ]
 
 [[package]]

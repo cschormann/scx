@@ -6,26 +6,23 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use std::time::Instant;
-
-use scx_boolean::{BooleanOp, boolean};
+use scx_boolean::{BooleanOp, Tool, boolean, split_faces};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document};
 use scx_check::{Contacts, contract};
-use scx_deform::SpaceMap;
+use scx_deform::space::bend::{BendMap, Limit};
+use scx_deform::space::lattice::LatticeMap;
+use scx_deform::space::law::{Continuity, Law};
+use scx_deform::space::taper::TaperMap;
+use scx_deform::space::twist::TwistMap;
+use scx_deform::{MorphError, MorphRefusal, SpaceMap, deform_space};
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Basis;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector3d::Vec3;
-use scx_space::bend::{BendMap, Limit};
-use scx_space::lattice::LatticeMap;
-use scx_space::law::{Continuity, Law};
-use scx_space::taper::TaperMap;
-use scx_space::twist::{CutPlane, TwistMap};
-use scx_space::{SpaceError, bent, moved};
-use scx_surface::Surface;
+use scx_surface::{Plane, Surface};
 use scx_testkit::bodies::made;
 
 const X: [f64; 3] = [1.0, 0.0, 0.0];
@@ -93,26 +90,27 @@ fn vol(b: &Brep) -> f64 {
 }
 
 /// `body` moved by `map`, checked, with its time and proofs printed.
-fn run(name: &str, body: &Brep, map: &dyn SpaceMap, cuts: &[CutPlane], aim: f64) -> Brep {
+fn run(name: &str, body: &Brep, map: &dyn SpaceMap, cuts: &[Plane], aim: f64) -> Brep {
     judged(name, |cx| {
-        moved(body, map, cuts, mm(aim), cx).map(|d| d.0.body)
+        let body = if cuts.is_empty() {
+            body.clone()
+        } else {
+            let tools: Vec<Surface> = cuts.iter().map(|c| Surface::Plane(*c)).collect();
+            let tools: Vec<Tool<'_>> = tools.iter().map(Tool::Surface).collect();
+            let faces: Vec<_> = body.faces().map(scx_brep::Face::id).collect();
+            split_faces(body, &faces, &tools, cx).unwrap().body
+        };
+        deform_space(&body, map, mm(aim), cx).map(|d| d.body)
     })
 }
 
-/// [`run`] by [`bent`].
-fn run_bend(name: &str, body: &Brep, map: &BendMap, cuts: &[CutPlane], aim: f64) -> Brep {
-    judged(name, |cx| {
-        bent(body, map, cuts, mm(aim), cx).map(|d| d.0.body)
-    })
-}
-
-fn judged(name: &str, make: impl FnOnce(&mut Cx<'_>) -> Result<Brep, SpaceError>) -> Brep {
-    let t = Instant::now();
+fn judged(name: &str, make: impl FnOnce(&mut Cx<'_>) -> Result<Brep, MorphError>) -> Brep {
     let out = with(|cx| make(cx).unwrap_or_else(|e| panic!("{name}: {e}")));
-    let took = t.elapsed();
     with(|cx| {
         contract(&out, cx, Contacts::Refused).unwrap_or_else(|e| panic!("{name}: contract {e:?}"))
     });
+    let found = with(|cx| scx_check::check(&out, cx, scx_check::Scope::Full).unwrap());
+    assert!(found.list.is_empty(), "{name}: {:?}", found.list);
     let (mut yes, mut no, mut worst) = (0, 0, 0.0_f64);
     let uses = out.faces().flat_map(|f| {
         f.uses()
@@ -122,13 +120,13 @@ fn judged(name: &str, make: impl FnOnce(&mut Cx<'_>) -> Result<Brep, SpaceError>
     for r in uses.chain(out.edges().filter_map(|e| e.accuracy().copied())) {
         worst = worst.max(r.acc.length().mm());
         if matches!(r.basis, Basis::Certified(_)) {
-            yes += 1
+            yes += 1;
         } else {
-            no += 1
+            no += 1;
         }
     }
     eprintln!(
-        "{name}: {} faces ({} flat), {took:.2?}, {yes} proved {no} sampled, worst {worst:.2e}",
+        "{name}: {} faces ({} flat), {yes} proved {no} sampled, worst {worst:.2e}",
         out.faces().count(),
         flat(&out)
     );
@@ -187,13 +185,13 @@ fn a_bend_scales_the_volume_by_the_mean_distance_from_its_axis() {
     let map = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
     let factor = 1.0 - (SIZE[2] / 2.0) / 40.0;
     near(
-        vol(&run_bend("bend block", &block(), &map, &[], 0.01)),
+        vol(&run("bend block", &block(), &map, &[], 0.01)),
         WHOLE * factor,
         1e-6,
     );
     let v = vol(&bored());
     near(
-        vol(&run_bend("bend bored", &bored(), &map, &[], 0.01)),
+        vol(&run("bend bored", &bored(), &map, &[], 0.01)),
         v * factor,
         FIT,
     );
@@ -217,10 +215,10 @@ fn a_bend_between_limits_leaves_both_ends_straight() {
     let cuts = map.cut_planes(lo, hi);
     assert_eq!(cuts.len(), 2);
     let factor = 1.0 - (SIZE[2] / 2.0) / 25.0;
-    let out = run_bend("bend limits", &block(), &map, &cuts, 0.01);
+    let out = run("bend limits", &block(), &map, &cuts, 0.01);
     near(vol(&out), WHOLE * (0.5 + 0.5 * factor), FIT);
     assert!(flat(&out) >= 10, "{} flat", flat(&out));
-    run_bend("bend limits bored", &bored(), &map, &cuts, 0.01);
+    run("bend limits bored", &bored(), &map, &cuts, 0.01);
 }
 
 #[test]
@@ -312,7 +310,7 @@ fn everywhere(name: &str, body: &Brep) {
     let taper = TaperMap::new([lo[0], mid[1], mid[2]], X, long, 0.6).unwrap();
     run(&format!("{name} taper"), body, &taper, &[], 0.01);
     let bend = BendMap::new([mid[0], mid[1], lo[2]], Z, Y, 2.0 * (hi[2] - lo[2])).unwrap();
-    run_bend(&format!("{name} bend"), body, &bend, &[], 0.01);
+    run(&format!("{name} bend"), body, &bend, &[], 0.01);
     let mut cage = LatticeMap::around(lo, hi, 0.02, [3; 3], [5, 4, 4]).unwrap();
     for j in 0..4 {
         cage.move_control_point(2, j, 3, [0.0, 0.0, 0.3 * (hi[2] - lo[2])]);
@@ -381,4 +379,74 @@ fn ring() {
 fn after_another() {
     let twist = TwistMap::new([0.0, 10.0, 5.0], X, 60.0, 0.6).unwrap();
     everywhere("twisted", &run("first twist", &bored(), &twist, &[], 0.01));
+}
+
+#[test]
+fn a_face_across_a_limit_is_refused_by_name() {
+    let limit = Limit::Point {
+        at: [45.0, 0.0, 0.0],
+    };
+    let bend = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
+    let map = bend.limited(&[limit]).unwrap();
+    let body = block();
+    let got = with(|cx| deform_space(&body, &map, mm(0.01), cx).map(|_| ()));
+    let Err(MorphError::Refused(MorphRefusal::Creased { face })) = got else {
+        panic!("{got:?}")
+    };
+    assert!(body.face(face).is_some());
+}
+
+/// The maps extend the closed-form ones: with no limits and an even law they are those maps.
+#[test]
+fn the_unlimited_bend_and_the_even_twist_are_the_closed_form_maps() {
+    use scx_num::vector3d::Point3;
+    use scx_surface::{Bend, Twist, VolumeMap};
+    let bend = Bend::new(
+        Frame::new(
+            Point3::new(30.0, 0.0, 40.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        )
+        .unwrap(),
+        mm(40.0),
+    )
+    .unwrap();
+    let twist = Twist::new(
+        Frame::new(
+            Point3::new(0.0, 10.0, 5.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap(),
+        mm(300.0),
+    )
+    .unwrap();
+    let turn = 60.0 / 300.0 * core::f64::consts::TAU;
+    let ours: [(&dyn SpaceMap, VolumeMap); 2] = [
+        (&BendMap::from(bend), VolumeMap::Bend(bend)),
+        (
+            &TwistMap::new([0.0, 10.0, 5.0], X, 60.0, turn).unwrap(),
+            VolumeMap::Twist(twist),
+        ),
+    ];
+    for (map, exact) in ours {
+        for p in [[1.0, 2.0, 3.0], [30.0, 20.0, 10.0], [59.0, 0.5, 9.0]] {
+            let p = Point3::new(p[0], p[1], p[2]);
+            let apart = map.map_point(p).unwrap().distance(exact.map(p));
+            assert!(apart < 1e-12, "{apart}");
+        }
+    }
+}
+
+/// A bore's wall closes on itself, and says so: a round along its rim reads across the seam.
+#[test]
+fn a_bores_moved_wall_still_closes_on_itself() {
+    use scx_nurbs_surface::ParamAxis;
+    let map = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
+    let out = run("bend bored", &bored(), &map, &[], 0.01);
+    let closed = out.faces().any(|f| {
+        matches!(f.surface(), Surface::Nurbs(n)
+            if n.period(ParamAxis::U).is_some() || n.period(ParamAxis::V).is_some())
+    });
+    assert!(closed);
 }

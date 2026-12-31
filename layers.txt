@@ -54,6 +54,7 @@ scx-gears
 scx-gears-scx
 scx-threads
 scx-plastic
+scx-warp
 scx-surfacing
 scx-paths
 scx-weld
@@ -82,6 +83,7 @@ scx-prismatic
 scx-gears
 scx-threads
 scx-plastic
+scx-warp
 scx-surfacing
 scx-paths
 scx-weld
