@@ -985,7 +985,7 @@ fn towards(a: f64, b: f64, count: usize, breaks: &[f64], ends: bool) -> Vec<f64>
     let last = marks.len() - 2;
     let mut out = vec![a];
     for (i, w) in marks.windows(2).enumerate() {
-        let [lo, hi] = [w[0], w[1]];
+        let &[lo, hi] = w else { continue };
         let n = ((steps as f64 * (hi - lo) / (b - a)).round() as usize).max(1);
         let h = (hi - lo) / n as f64;
         let near = |k: u32| h / f64::from(2u32.pow(k));
@@ -1093,7 +1093,7 @@ fn run_on(ts: &[f64], closed: bool) -> (Vec<f64>, Vec<usize>) {
             let past = if i == ahead * turn + turn {
                 b
             } else {
-                ts[at] + (turns as f64 - ahead as f64) * (b - a)
+                ts.get(at).copied().unwrap_or(a) + (turns as f64 - ahead as f64) * (b - a)
             };
             (past, at)
         })
@@ -1180,9 +1180,11 @@ fn refit_surface(
     };
     loop {
         stop.check()?;
-        let places =
-            |a, b, n, i: usize| towards(a, b, n, &breaks[i], closed[i] && !breaks[i].is_empty());
-        let (us, vs) = (places(lo.x, hi.x, nu, 0), places(lo.y, hi.y, nv, 1));
+        let places = |a, b, n, breaks: &[f64], closed: bool| {
+            towards(a, b, n, breaks, closed && !breaks.is_empty())
+        };
+        let us = places(lo.x, hi.x, nu, &breaks[0], closed[0]);
+        let vs = places(lo.y, hi.y, nv, &breaks[1], closed[1]);
         let mut pts = Vec::with_capacity(us.len() * vs.len());
         // A closed direction's last points are its first ones, so the net closes exactly.
         let around = |i: usize, n: usize, closed: bool| if closed && i + 1 == n { 0 } else { i };
