@@ -9,7 +9,7 @@
 //! and a taper that follow a law along an axis ([`twist`], [`taper`], [`law`]), a B-spline lattice
 //! ([`lattice`]) and the guide curves that move its points ([`guides`]); the rigid motion a map
 //! gives a body that rides along ([`carry`]); and a display mesh moved at a drag's pace
-//! ([`draw`]).
+//! ([`draw`]), and where on bodies a map's axis or plane is placed ([`place`]).
 //!
 //! A map smooth only piece by piece (a twist between two limits) creases a face its limits
 //! cross. It names those planes ([`SpaceMap::creases`]); the caller splits the faces there first
@@ -22,6 +22,7 @@ pub mod draw;
 pub mod guides;
 pub mod lattice;
 pub mod law;
+pub mod place;
 pub mod taper;
 pub mod twist;
 

@@ -16,10 +16,14 @@ const SIZE: [f64; 3] = [8.0, 6.0, 40.0];
 
 /// A box from the origin, two triangles a side, facing out, and its four long edges.
 struct Bar {
-    points: Vec<Vec3>,
-    normals: Vec<Vec3>,
+    points: Vec<[f64; 3]>,
+    normals: Vec<[f64; 3]>,
     triangles: Vec<[u32; 3]>,
-    edges: Vec<[Vec3; 2]>,
+    edges: Vec<[[f64; 3]; 2]>,
+}
+
+fn xyz(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
 }
 
 fn bar() -> Bar {
@@ -35,13 +39,13 @@ fn bar() -> Bar {
         let out = n * (1.0 / n.length());
         for (from, facing, [u, v]) in [(n, out, [u, v]), (Vec3::ZERO, out * -1.0, [v, u])] {
             let k = u32::try_from(points.len()).unwrap();
-            points.extend([from, from + u, from + u + v, from + v]);
-            normals.extend([facing; 4]);
+            points.extend([from, from + u, from + u + v, from + v].map(xyz));
+            normals.extend([xyz(facing); 4]);
             triangles.extend([[k, k + 1, k + 2], [k, k + 2, k + 3]]);
         }
     }
     let feet = [Vec3::ZERO, ways[0], ways[1], ways[0] + ways[1]];
-    let edges = feet.map(|p| [p, p + ways[2]]).to_vec();
+    let edges = feet.map(|p| [p, p + ways[2]].map(xyz)).to_vec();
     Bar {
         points,
         normals,
@@ -51,7 +55,7 @@ fn bar() -> Bar {
 }
 
 impl Bar {
-    fn shape(&self) -> Shape<'_, Vec3> {
+    fn shape(&self) -> Shape<'_, [f64; 3]> {
         Shape {
             points: &self.points,
             normals: &self.normals,
@@ -100,7 +104,7 @@ fn drawn_as_mapped(name: &str, map: &dyn SpaceMap, drawn: &Drawn, volume: f64) {
     );
     for [from, to] in &bar.edges {
         for end in [from, to] {
-            let q = map.map_point(end.to_point()).unwrap();
+            let q = map.map_point(Point3::new(end[0], end[1], end[2])).unwrap();
             assert!(
                 lines.iter().flatten().any(|p| (*p - q).length() < 1e-7),
                 "{name}: no line ends at {q:?}"

@@ -44,6 +44,38 @@ pub fn pixel_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     pixel_distance(p, [ax + dx * t, ay + dy * t])
 }
 
+/// The point nearest the pointer on the line through the screen points `line`: how far along it is,
+/// from 0 at the first point to 1 at the last with every piece counting the same, and its
+/// distance. An infinite distance for fewer than two points.
+#[must_use]
+pub fn pixel_line_nearest(p: [f32; 2], line: &[[f32; 2]]) -> (f32, f32) {
+    #[allow(clippy::cast_precision_loss)] // points on a screen
+    let pieces = line.len().saturating_sub(1) as f32;
+    let (mut best, mut before) = ((0.0, f32::INFINITY), 0.0_f32);
+    for (&[ax, ay], &[bx, by]) in line.iter().zip(line.iter().skip(1)) {
+        let (ab, ap) = ([bx - ax, by - ay], [p[0] - ax, p[1] - ay]);
+        let t =
+            (pixel_component(ap, ab) / pixel_component(ab, ab).max(MIN_SEGMENT2)).clamp(0.0, 1.0);
+        let far = pixel_distance(p, [ax + ab[0] * t, ay + ab[1] * t]);
+        if far < best.1 {
+            best = ((before + t) / pieces, far);
+        }
+        before += 1.0;
+    }
+    best
+}
+
+/// Whether the pointer lies in the convex outline `corners` (in order, either way round) or on its
+/// edge.
+#[must_use]
+pub fn pixel_in_convex([x, y]: [f32; 2], corners: &[[f32; 2]]) -> bool {
+    let sides = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|([ax, ay], [bx, by])| (bx - ax) * (y - ay) - (by - ay) * (x - ax));
+    sides.clone().all(|s| s >= 0.0) || sides.clone().all(|s| s <= 0.0)
+}
+
 /// The angle of a displacement on an oriented manipulator ring with axes `x` and `y`.
 #[must_use]
 pub fn ring_angle(delta: Vec3, x: Vec3, y: Vec3) -> f64 {
@@ -557,6 +589,24 @@ mod tests {
 
     fn bounds(min: [f64; 3], max: [f64; 3]) -> Extent3d {
         Extent3d::from_corners(Point3::from(min), Point3::from(max)).unwrap()
+    }
+
+    #[test]
+    fn a_pointer_against_a_screen_line_and_outline() {
+        let line = [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0]];
+        assert_eq!(pixel_line_nearest([5.0, -3.0], &line), (0.25, 3.0));
+        assert_eq!(pixel_line_nearest([14.0, 10.0], &line), (0.75, 4.0));
+        assert_eq!(
+            pixel_line_nearest([0.0; 2], &line[..1]),
+            (0.0, f32::INFINITY)
+        );
+        let mut outline = [[0.0, 0.0], [10.0, 0.0], [12.0, 8.0], [0.0, 8.0]];
+        for _ in 0..2 {
+            assert!(pixel_in_convex([10.5, 4.0], &outline));
+            assert!(pixel_in_convex([0.0, 4.0], &outline));
+            assert!(!pixel_in_convex([11.8, 4.0], &outline));
+            outline.reverse();
+        }
     }
 
     #[test]

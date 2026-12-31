@@ -47,12 +47,12 @@ pub struct Shape<'a, P> {
     pub lines: Vec<&'a [P]>,
 }
 
-impl<P: Copy + Into<Vec3>> Shape<'_, P> {
+impl<P: Copy + Into<[f64; 3]>> Shape<'_, P> {
     fn corner(&self, k: u32) -> Option<End> {
         let k = usize::try_from(k).ok()?;
         Some((
-            (*self.points.get(k)?).into(),
-            (*self.normals.get(k)?).into(),
+            column((*self.points.get(k)?).into()),
+            column((*self.normals.get(k)?).into()),
         ))
     }
 
@@ -68,7 +68,7 @@ impl<P: Copy + Into<Vec3>> Shape<'_, P> {
         self.lines.iter().flat_map(|l| {
             l.iter()
                 .zip(l.iter().skip(1))
-                .map(|(a, b)| [(*a).into(), (*b).into()])
+                .map(|(a, b)| [column((*a).into()), column((*b).into())])
         })
     }
 }
@@ -101,7 +101,7 @@ impl Table {
         let at = (0..=LAW_STEPS)
             .map(|i| {
                 let z = length * f64::from(i) / f64::from(LAW_STEPS);
-                f(Ivl::from(z)).map(|v| v.map(|x| x.mid()))
+                f(Ivl::from(z)).map(|v| v.map(Ivl::mid))
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self { length, at })
@@ -349,7 +349,7 @@ impl Drawn {
 
     /// Draws `shape` moved: every triangle's corners with their normals to `tri`, every straight
     /// piece of its lines to `line`.
-    pub fn draw<P: Copy + Into<Vec3>>(
+    pub fn draw<P: Copy + Into<[f64; 3]>>(
         &self,
         shape: &Shape<'_, P>,
         mut tri: impl FnMut([(Point3, Vec3); 3]),
@@ -359,7 +359,7 @@ impl Drawn {
         let (lo, hi) = shape
             .points
             .iter()
-            .map(|p| place((*p).into())[0])
+            .map(|p| place(column((*p).into()))[0])
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
                 (lo.min(s), hi.max(s))
             });
@@ -494,7 +494,7 @@ impl LatticeMap {
     /// `shapes` cut until no triangle side or line piece is longer than `h`, to be moved by this
     /// lattice and any other over the same box with the same counts.
     #[must_use]
-    pub fn cut<'a, P: Copy + Into<Vec3> + 'a>(
+    pub fn cut<'a, P: Copy + Into<[f64; 3]> + 'a>(
         &self,
         shapes: impl IntoIterator<Item = Shape<'a, P>>,
         h: f64,
@@ -540,17 +540,17 @@ impl LatticeMap {
                         let (mut w, mut wz) = (Vec3::ZERO, Vec3::ZERO);
                         for (d, [z, z1]) in self.row(i0 + i, j0 + j, *k0).iter().zip(zs) {
                             let d = column(*d);
-                            w = w + d * *z;
-                            wz = wz + d * *z1;
+                            w += d * *z;
+                            wz += d * *z1;
                         }
-                        v = v + w * *y;
-                        vy = vy + w * *y1;
-                        vz = vz + wz * *y;
+                        v += w * *y;
+                        vy += w * *y1;
+                        vz += wz * *y;
                     }
-                    by = by + v * *x;
-                    dx = dx + v * *x1;
-                    dy = dy + vy * *x;
-                    dz = dz + vz * *x;
+                    by += v * *x;
+                    dx += v * *x1;
+                    dy += vy * *x;
+                    dz += vz * *x;
                 }
                 let (sx, sy, sz) = (Vec3::X + dx, Vec3::Y + dy, Vec3::Z + dz);
                 let (yz, zx, xy) = (sy.cross(sz), sz.cross(sx), sx.cross(sy));
