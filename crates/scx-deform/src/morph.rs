@@ -2099,14 +2099,7 @@ pub(crate) fn moved(
             if gap.is_nan() || gap > aim {
                 return Err(gap_refused());
             }
-            // The gap to the kernel's image of a surface is measured to its net and widened by
-            // the net's bound ([`scx_surface::curve_surface_gap`]), so the net's miss counts
-            // twice: once as the net stands from the image, once in the widening.
-            let through_net = match s {
-                Surface::Procedural(_) => sm,
-                _ => 0.0,
-            };
-            let cur = gap.max(sm + through_net + em + old);
+            let cur = gap.max(sm + em + old);
             let edge_sure = proved.get(i).copied().unwrap_or(false);
             // A bound that is not certified needs only the aim's verdict (a gap proved past
             // the aim is refused); `cur` is tried first only where the bound can be.
@@ -2253,13 +2246,20 @@ pub(crate) fn moved(
     finished(draft, cx, budget.used())
 }
 
-/// Face `f`'s image as the kernel holds it ([`scx_surface::InVolume`]: the surface through a
-/// closed-form map, in the surface's own uv, so a closed face stays closed, with a net fitted
-/// to it and certified) over the uv box `dom`, where `map` is that closed form all over the
-/// face ([`Moves::volume_over`]); `None` where it is not, or where the fit does not come within
-/// `aim`, and the face is fitted by [`refit_surface`] as before. The kernel's search places the
-/// fewest cells its certificate proves, where sampling through the map and proving each cell
-/// of a doubled grid takes many times as long.
+/// Face `f`'s image under `map` as the net of the kernel's certified fit of it
+/// ([`scx_surface::InVolume`]: the surface through a closed-form map, in the surface's own uv)
+/// over the uv box `dom`, where `map` is that closed form all over the face
+/// ([`Moves::volume_over`]); `None` where it is not, where the fit does not come within `aim`,
+/// or where a direction the face closes in does not close smoothly, and the face is fitted by
+/// [`refit_surface`] as before. The kernel's search places the fewest cells its certificate
+/// proves, where sampling through the map and proving each cell of a doubled grid takes many
+/// times as long.
+///
+/// The face keeps a plain net, as [`refit_surface`]'s does, so later features read it as any
+/// other NURBS face. In a direction the face closes in, the net's ends are made one row and its
+/// partials there one ([`close_net`]), and the net takes its period: a round along a bore's rim
+/// reads across the seam. The miss is the fit's certified bound plus the furthest a control
+/// point moved in closing it.
 ///
 /// # Errors
 ///
@@ -2281,23 +2281,126 @@ fn kernel_fit(
         return Ok(None);
     };
     stop.check()?;
-    // Half the aim: the gaps of the face's edges are measured through the net and count its
-    // bound twice, so the edges' records stay as near as a fitted face's would.
-    let image =
+    // Half the aim, so closing the net has room within it.
+    let Ok(image) =
         scx_surface::InVolume::new(f.surface().clone(), volume, dom, aim / 2.0, budget, stop)
-            .and_then(|image| {
-                let miss = image.bound();
-                scx_surface::Procedural::new(image).map(|p| (p, miss))
-            });
-    let Ok((image, miss)) = image else {
+    else {
         stop.check()?;
         return Ok(None);
     };
+    let closed = if map.keeps_closure() {
+        closes(f.surface(), dom)
+    } else {
+        [false; 2]
+    };
+    let Some((net, moved)) = close_net(image.net(), closed) else {
+        return Ok(None);
+    };
+    let net = Arc::new(net).with_smooth_periods();
+    let axes = [
+        scx_nurbs_surface::ParamAxis::U,
+        scx_nurbs_surface::ParamAxis::V,
+    ];
+    if axes
+        .iter()
+        .zip(closed)
+        .any(|(&axis, c)| c && net.period(axis).is_none())
+    {
+        return Ok(None);
+    }
+    // The moved net is within `moved` of the fitted one: a B-spline point is a convex sum of
+    // its control points. The slack covers the rounding of the moves themselves.
+    let size = net
+        .points()
+        .points()
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, x| m.max(x.abs()));
+    let miss = (image.bound() + moved) * (1.0 + 8.0 * f64::EPSILON) + 8.0 * f64::EPSILON * size;
+    if miss.is_nan() || miss > aim {
+        return Ok(None);
+    }
     Ok(Some(Refit {
-        fit: Surface::Procedural(Arc::new(image)),
+        fit: Surface::Nurbs(net),
         miss,
         proved: true,
     }))
+}
+
+/// The non-rational clamped net `net` made to close smoothly in each direction that is
+/// `closed`, and the furthest a control point moved: in such a direction the two end rows
+/// become their mean, one row, and the rows beside them are set so the partials at the two
+/// ends are one (the mean of the two, each end's span taken into account). `None` for a
+/// rational net, or one with too few rows to close.
+fn close_net(
+    net: &scx_nurbs_surface::NurbsSurface<3>,
+    closed: [bool; 2],
+) -> Option<(scx_nurbs_surface::NurbsSurface<3>, f64)> {
+    use scx_nurbs_surface::ParamAxis;
+    if closed == [false; 2] {
+        return Some((net.clone(), 0.0));
+    }
+    if net.weights().is_some() {
+        return None;
+    }
+    let (rows, cols) = (net.points().nrows(), net.points().ncols());
+    let mut pts = net.points().points().to_vec();
+    let mut moved = 0.0f64;
+    let mut shift = |at: usize, to: [f64; 3], pts: &mut Vec<[f64; 3]>| -> Option<()> {
+        let p = pts.get_mut(at)?;
+        let d = Vec3::from_array(to) - Vec3::from_array(*p);
+        moved = moved.max(d.length());
+        *p = to;
+        Some(())
+    };
+    for (axis, c) in [(ParamAxis::U, closed[0]), (ParamAxis::V, closed[1])] {
+        if !c {
+            continue;
+        }
+        let kv = net.knot_vector(axis);
+        let (p, k) = (kv.degree(), kv.knots());
+        let (n, across) = match axis {
+            ParamAxis::U => (rows, cols),
+            ParamAxis::V => (cols, rows),
+        };
+        if p < 1 || n < p + 3 || !kv.is_clamped() {
+            return None;
+        }
+        let m = k.len().checked_sub(1)?;
+        // The partial at the start is `p (P1 - P0) / ha`, at the end `p (Pn - Pn-1) / hb`.
+        let ha = k.get(p + 1)? - k.get(1)?;
+        let hb = k.get(m - 1)? - k.get(m.checked_sub(p + 1)?)?;
+        if !(ha > 0.0 && hb > 0.0) {
+            return None;
+        }
+        let at = |i: usize, j: usize| match axis {
+            ParamAxis::U => i * cols + j,
+            ParamAxis::V => j * cols + i,
+        };
+        for j in 0..across {
+            let get =
+                |i: usize, pts: &Vec<[f64; 3]>| pts.get(at(i, j)).map(|&q| Vec3::from_array(q));
+            let (p0, p1) = (get(0, &pts)?, get(1, &pts)?);
+            let (q1, q0) = (get(n - 2, &pts)?, get(n - 1, &pts)?);
+            let mid = (p0 + q0) * 0.5;
+            let slope = ((p1 - p0) * (1.0 / ha) + (q0 - q1) * (1.0 / hb)) * 0.5;
+            let mid = mid.to_array();
+            shift(at(0, j), mid, &mut pts)?;
+            shift(at(n - 1, j), mid, &mut pts)?;
+            let mid = Vec3::from_array(mid);
+            shift(at(1, j), (mid + slope * ha).to_array(), &mut pts)?;
+            shift(at(n - 2, j), (mid - slope * hb).to_array(), &mut pts)?;
+        }
+    }
+    let points = Net::new(rows, cols, pts).ok()?;
+    let out = scx_nurbs_surface::NurbsSurface::new(
+        net.knot_vector(ParamAxis::U).clone(),
+        net.knot_vector(ParamAxis::V).clone(),
+        points,
+        None,
+    )
+    .ok()?;
+    Some((out, moved))
 }
 
 /// The exact image of face `f`'s surface under `map`, whether it keeps the uv, and the similarity
