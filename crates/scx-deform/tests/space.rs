@@ -484,16 +484,39 @@ fn the_unlimited_bend_and_the_even_twist_are_the_closed_form_maps() {
 }
 
 /// A bore's wall closes on itself, and says so: a round along its rim reads across the seam.
+/// The wall has no exact image, so it is a net or the kernel's image of the bore (neither an
+/// analytic kind), and its domain is periodic in one direction.
 #[test]
 fn a_bores_moved_wall_still_closes_on_itself() {
-    use scx_nurbs_surface::ParamAxis;
     let map = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
     let out = run("bend bored", &bored(), &map, &[], 0.01);
     let closed = out.faces().any(|f| {
-        matches!(f.surface(), Surface::Nurbs(n)
-            if n.period(ParamAxis::U).is_some() || n.period(ParamAxis::V).is_some())
+        let d = f.surface().domain();
+        matches!(f.surface(), Surface::Nurbs(_) | Surface::Procedural(_))
+            && (d.u.period().is_some() || d.v.period().is_some())
     });
     assert!(closed);
+}
+
+/// Inside a bend, a bore's wall, which has no exact image, is the kernel's image of it (the
+/// bore through the closed-form bend, with a certified net): one such face, whose edges' gaps
+/// are certified and stay well inside the aim, where measuring them through the net without
+/// allowing for its bound proved them only near the aim itself.
+#[test]
+fn a_bore_inside_a_bend_is_the_kernels_image_of_its_wall() {
+    let aim = 0.01;
+    let map = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
+    let out = run("bend bored", &bored(), &map, &[], aim);
+    let walls: Vec<_> = out
+        .faces()
+        .filter(|f| matches!(f.surface(), Surface::Procedural(_)))
+        .collect();
+    assert_eq!(walls.len(), 1);
+    for u in walls.iter().flat_map(|f| f.uses()) {
+        let r = u.record().bound.as_deref().copied().unwrap();
+        assert!(matches!(r.basis, Basis::Certified(_)), "{r:?}");
+        assert!(r.acc.length().mm() < aim / 2.0, "{r:?}");
+    }
 }
 
 /// Limits at a slant to the body cut its faces into shapes whose uv rectangles reach past them.

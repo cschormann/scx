@@ -642,6 +642,12 @@ pub(crate) trait Moves {
         let _ = (surface, near, over);
         None
     }
+    /// The closed-form map this is all over `over`
+    /// ([`crate::space::SpaceMap::volume_over`]).
+    fn volume_over(&self, over: &Extent3d) -> Option<scx_surface::VolumeMap> {
+        let _ = over;
+        None
+    }
     /// The smooth map this is over `face`, where it is smooth only piece by piece
     /// ([`crate::space::SpaceMap::one_side`]).
     fn one_side(&self, face: scx_brep::Face<'_>) -> Option<Box<dyn crate::space::SpaceMap>> {
@@ -1986,6 +1992,11 @@ pub(crate) fn moved(
         let dom = f
             .uv_box()
             .ok_or_else(|| refused(MorphRefusal::NoDomain { face: id }))?;
+        // The kernel's image is a rule too: the fallback that fits every face skips it.
+        if exact && let Some(s) = kernel_fit(f, map, zone, dom, fit_aim, &mut budget, cx.stop)? {
+            surfaces.push((id, s));
+            continue;
+        }
         let ours = match &side {
             Some(m) => match refit_surface(f.surface(), dom, m, fit_aim, &mut budget, cx.stop) {
                 // The piece does not run on as far as the rectangle.
@@ -2088,7 +2099,14 @@ pub(crate) fn moved(
             if gap.is_nan() || gap > aim {
                 return Err(gap_refused());
             }
-            let cur = gap.max(sm + em + old);
+            // The gap to the kernel's image of a surface is measured to its net and widened by
+            // the net's bound ([`scx_surface::curve_surface_gap`]), so the net's miss counts
+            // twice: once as the net stands from the image, once in the widening.
+            let through_net = match s {
+                Surface::Procedural(_) => sm,
+                _ => 0.0,
+            };
+            let cur = gap.max(sm + through_net + em + old);
             let edge_sure = proved.get(i).copied().unwrap_or(false);
             // A bound that is not certified needs only the aim's verdict (a gap proved past
             // the aim is refused); `cur` is tried first only where the bound can be.
@@ -2233,6 +2251,53 @@ pub(crate) fn moved(
         .map_err(|_| MorphError::Defect(MorphDefect::Pcurve { face: id }))?;
     }
     finished(draft, cx, budget.used())
+}
+
+/// Face `f`'s image as the kernel holds it ([`scx_surface::InVolume`]: the surface through a
+/// closed-form map, in the surface's own uv, so a closed face stays closed, with a net fitted
+/// to it and certified) over the uv box `dom`, where `map` is that closed form all over the
+/// face ([`Moves::volume_over`]); `None` where it is not, or where the fit does not come within
+/// `aim`, and the face is fitted by [`refit_surface`] as before. The kernel's search places the
+/// fewest cells its certificate proves, where sampling through the map and proving each cell
+/// of a doubled grid takes many times as long.
+///
+/// # Errors
+///
+/// The stop flag.
+fn kernel_fit(
+    f: scx_brep::Face<'_>,
+    map: &impl Moves,
+    zone: f64,
+    dom: Extent2d,
+    aim: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Refit<Surface>>, MorphError> {
+    let margin = f.rim_accuracy().map_or(0.0, |a| a.length().mm()) + zone;
+    let Some(over) = f.bounding_box().map(|b| less(b, margin)) else {
+        return Ok(None);
+    };
+    let Some(volume) = map.volume_over(&over) else {
+        return Ok(None);
+    };
+    stop.check()?;
+    // Half the aim: the gaps of the face's edges are measured through the net and count its
+    // bound twice, so the edges' records stay as near as a fitted face's would.
+    let image =
+        scx_surface::InVolume::new(f.surface().clone(), volume, dom, aim / 2.0, budget, stop)
+            .and_then(|image| {
+                let miss = image.bound();
+                scx_surface::Procedural::new(image).map(|p| (p, miss))
+            });
+    let Ok((image, miss)) = image else {
+        stop.check()?;
+        return Ok(None);
+    };
+    Ok(Some(Refit {
+        fit: Surface::Procedural(Arc::new(image)),
+        miss,
+        proved: true,
+    }))
 }
 
 /// The exact image of face `f`'s surface under `map`, whether it keeps the uv, and the similarity

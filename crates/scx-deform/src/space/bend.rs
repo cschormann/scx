@@ -832,14 +832,16 @@ impl SpaceMap for BendMap {
 
     /// Between the limits: the image scx's own bend gives by rule.
     fn exact_surface(&self, surface: &Surface, near: Point3, over: Box3) -> Option<(Surface, Uv)> {
+        let bend = self.volume_over(over)?;
+        plain_image(&bend, surface, near)
+    }
+
+    fn volume_over(&self, over: Box3) -> Option<VolumeMap> {
         let [s, d, _] = self.local_box(over)?;
-        if s.lo < self.start.unwrap_or(f64::NEG_INFINITY) - SLACK
-            || s.hi > self.end.unwrap_or(f64::INFINITY) + SLACK
-            || d.hi >= self.radius()
-        {
-            return None;
-        }
-        plain_image(&VolumeMap::Bend(self.bend), surface, near)
+        let bent = s.lo >= self.start.unwrap_or(f64::NEG_INFINITY) - SLACK
+            && s.hi <= self.end.unwrap_or(f64::INFINITY) + SLACK
+            && d.hi < self.radius();
+        bent.then_some(VolumeMap::Bend(self.bend))
     }
 }
 
