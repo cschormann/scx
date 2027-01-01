@@ -1279,6 +1279,50 @@ impl scx_brep::Located for DeformUnsupported {
 mod tests {
     use super::*;
 
+    /// A net closed both ways moves the points near its corners once for each direction, and
+    /// the move `close_net` reports is the furthest any point went in all, not the furthest
+    /// single step.
+    #[test]
+    fn closing_a_net_both_ways_counts_both_moves_of_a_corner() {
+        use scx_num::vector3d::Vec3;
+        use scx_nurbs_surface::{Net, NurbsSurface};
+        let n = 7;
+        let knots = || {
+            KnotVector::new(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0],
+            )
+            .unwrap()
+        };
+        // A grid whose far row and far column stand off its near ones, each by its own amount.
+        let pts: Vec<[f64; 3]> = (0..n)
+            .flat_map(|i| {
+                (0..n).map(move |j| {
+                    let (a, b) = (i as f64, j as f64);
+                    let off =
+                        if i == n - 1 { 1e-4 } else { 0.0 } + if j == n - 1 { 2e-4 } else { 0.0 };
+                    [a + 0.3 * b, b, 0.1 * a * b + off]
+                })
+            })
+            .collect();
+        let net = NurbsSurface::new(knots(), knots(), Net::new(n, n, pts.clone()).unwrap(), None)
+            .unwrap();
+        let (closed, moved) = morph::close_net(&net, [true, true]).unwrap();
+        let most = pts
+            .iter()
+            .zip(closed.points().points())
+            .map(|(a, b)| (Vec3::from_array(*a) - Vec3::from_array(*b)).length())
+            .fold(0.0f64, f64::max);
+        assert!(most > 0.0);
+        assert!(moved >= most, "counted {moved}, moved {most}");
+        // The end rows and columns are one, so the net closes in both directions.
+        let p = closed.points();
+        for k in 0..n {
+            assert_eq!(p.get(0, k), p.get(n - 1, k));
+            assert_eq!(p.get(k, 0), p.get(k, n - 1));
+        }
+    }
+
     /// A record inside the zone: a use keeps it through a map (its `None` would say the pcurve
     /// is exact), widened by the stretch; an edge's or a vertex's is dropped where the map
     /// changed it. A fit's carry starts from the zone, not from the smaller record.

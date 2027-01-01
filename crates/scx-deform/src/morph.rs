@@ -2330,9 +2330,10 @@ fn kernel_fit(
 /// The non-rational clamped net `net` made to close smoothly in each direction that is
 /// `closed`, and the furthest a control point moved: in such a direction the two end rows
 /// become their mean, one row, and the rows beside them are set so the partials at the two
-/// ends are one (the mean of the two, each end's span taken into account). `None` for a
-/// rational net, or one with too few rows to close.
-fn close_net(
+/// ends are one (the mean of the two, each end's span taken into account). The move is
+/// measured from `net`'s points to the new ones. `None` for a rational net, or one with too
+/// few rows to close.
+pub(crate) fn close_net(
     net: &scx_nurbs_surface::NurbsSurface<3>,
     closed: [bool; 2],
 ) -> Option<(scx_nurbs_surface::NurbsSurface<3>, f64)> {
@@ -2345,12 +2346,8 @@ fn close_net(
     }
     let (rows, cols) = (net.points().nrows(), net.points().ncols());
     let mut pts = net.points().points().to_vec();
-    let mut moved = 0.0f64;
-    let mut shift = |at: usize, to: [f64; 3], pts: &mut Vec<[f64; 3]>| -> Option<()> {
-        let p = pts.get_mut(at)?;
-        let d = Vec3::from_array(to) - Vec3::from_array(*p);
-        moved = moved.max(d.length());
-        *p = to;
+    let shift = |at: usize, to: [f64; 3], pts: &mut Vec<[f64; 3]>| -> Option<()> {
+        *pts.get_mut(at)? = to;
         Some(())
     };
     for (axis, c) in [(ParamAxis::U, closed[0]), (ParamAxis::V, closed[1])] {
@@ -2392,6 +2389,15 @@ fn close_net(
             shift(at(n - 2, j), (mid - slope * hb).to_array(), &mut pts)?;
         }
     }
+    // Measured at the end: a point near a corner of a net closed both ways moves once for
+    // each direction.
+    let moved = net
+        .points()
+        .points()
+        .iter()
+        .zip(&pts)
+        .map(|(a, b)| (Vec3::from_array(*a) - Vec3::from_array(*b)).length())
+        .fold(0.0f64, f64::max);
     let points = Net::new(rows, cols, pts).ok()?;
     let out = scx_nurbs_surface::NurbsSurface::new(
         net.knot_vector(ParamAxis::U).clone(),

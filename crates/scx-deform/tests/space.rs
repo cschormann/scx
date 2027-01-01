@@ -530,6 +530,30 @@ fn a_bore_inside_a_bend_is_a_closed_net_of_the_kernels_fit() {
     }
 }
 
+/// A whole torus inside a bend closes in both directions: its one face is a plain net with a
+/// period each way, and the moved body passes the contract and the checks.
+#[test]
+fn a_torus_inside_a_bend_closes_both_ways() {
+    use scx_nurbs_surface::ParamAxis;
+    let torus = made::torus(&Frame::WORLD, mm(20.0), mm(5.0), &Document::default())
+        .unwrap()
+        .body;
+    let map = BendMap::new([0.0, 0.0, 0.0], Z, Y, 60.0).unwrap();
+    let out = run("bend torus", &torus, &map, &[], 0.01);
+    let nets: Vec<_> = out
+        .faces()
+        .filter_map(|f| match f.surface() {
+            Surface::Nurbs(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nets.len(), 1, "{} faces", out.faces().count());
+    assert!(
+        nets.iter()
+            .all(|n| n.period(ParamAxis::U).is_some() && n.period(ParamAxis::V).is_some())
+    );
+}
+
 /// Later features on a bent bore's wall: a drill across it, a slot through it, a twist and a
 /// second bend. Each was refused, or never ended, while the wall was a procedural face.
 #[test]
