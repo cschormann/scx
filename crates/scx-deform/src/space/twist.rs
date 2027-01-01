@@ -33,7 +33,7 @@ use scx_num::fmath as det;
 use scx_num::interval::Ivl;
 use scx_num::math::Affine;
 use scx_num::vector3d::Point3;
-use scx_surface::Plane;
+use scx_surface::{Plane, Surface, Uv};
 
 use crate::space::bend::{Limit, PARALLEL_TO_ROUNDING};
 use crate::space::law::{Law, bounded_sin_cos as sin_cos_certified};
@@ -829,5 +829,28 @@ impl SpaceMap for TwistMap {
         let z = square_at(plane, self.origin, self.col(2))?;
         let theta = self.angle_at(z);
         theta.is_finite().then(|| self.turned(theta))
+    }
+
+    /// A cylinder about the twist's own axis is its own image: each slice turns about the axis,
+    /// so every point of the cylinder stays on it, only at another angle. Its faces' edges move
+    /// round it and are fitted; the face keeps the cylinder and its pcurves are derived again.
+    fn exact_surface(
+        &self,
+        surface: &Surface,
+        _near: Point3,
+        _over: Box3,
+    ) -> Option<(Surface, Uv)> {
+        let Surface::Cylinder(cylinder) = surface else {
+            return None;
+        };
+        let frame = cylinder.frame();
+        let (o, z) = (frame.origin(), frame.z());
+        let (o, z) = ([o.x, o.y, o.z], [z.x, z.y, z.z]);
+        let a = self.col(2);
+        let [x, y, _] = self.local(o);
+        let reach = 1.0 + norm(combine(&[(1.0, o), (-1.0, self.origin)]));
+        let along = norm(cross(z, a)) <= PARALLEL_TO_ROUNDING;
+        let on_axis = det::hypot(x, y) <= 1e-9 * reach;
+        (along && on_axis).then(|| (surface.clone(), Uv::Moved))
     }
 }

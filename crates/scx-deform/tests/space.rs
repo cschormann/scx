@@ -293,6 +293,51 @@ fn a_lattice_moves_the_volume_its_jacobian_says() {
     near(vol(&still), vol(&bored()), 1e-12);
 }
 
+/// The cylinder faces of a body.
+fn round(b: &Brep) -> usize {
+    b.faces()
+        .filter(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .count()
+}
+
+/// A rod split along its length into four quarters, its axis along x through (5, 3, 2).
+fn quartered_rod(cx: &mut Cx<'_>) -> Brep {
+    let rod = made::cylinder(&lying(), mm(2.0), mm(30.0), cx.doc)
+        .unwrap()
+        .body;
+    let o = Vec3::new(5.0, 3.0, 2.0).to_point();
+    let across = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)];
+    let tools: Vec<Surface> = across
+        .iter()
+        .map(|n| {
+            Surface::Plane(Plane::new(
+                Frame::new(o, *n, Vec3::new(1.0, 0.0, 0.0)).unwrap(),
+            ))
+        })
+        .collect();
+    let tools: Vec<Tool<'_>> = tools.iter().map(Tool::Surface).collect();
+    let faces: Vec<_> = rod.faces().map(scx_brep::Face::id).collect();
+    split_faces(&rod, &faces, &tools, cx).unwrap().body
+}
+
+#[test]
+fn a_twist_keeps_a_cylinder_about_its_own_axis_exact() {
+    let rod = with(quartered_rod);
+    let quarters = round(&rod);
+    assert_eq!(quarters, 4, "the rod's side in four quarters");
+    let v = vol(&rod);
+    // A whole turn and a half over the rod's length, about its own axis.
+    let own = TwistMap::new([5.0, 3.0, 2.0], X, 30.0, 9.0).unwrap();
+    let out = run("twisted rod", &rod, &own, &[], 0.01);
+    assert_eq!(round(&out), quarters, "each quarter stays a cylinder");
+    near(vol(&out), v, 1e-9);
+    // About a parallel axis 1 mm off its own, the side is fitted.
+    let off = TwistMap::new([5.0, 4.0, 2.0], X, 30.0, 1.0).unwrap();
+    let out = run("rod twisted off its axis", &rod, &off, &[], 0.01);
+    assert_eq!(round(&out), 0, "fitted");
+    near(vol(&out), v, FIT);
+}
+
 /// Every map on bodies of each kind of face, and on one a map has already moved.
 fn everywhere(name: &str, body: &Brep) {
     let v = vol(body);
