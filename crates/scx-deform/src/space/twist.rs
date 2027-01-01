@@ -30,10 +30,13 @@ use std::sync::Arc;
 use crate::space::{Box3, Hessian3, JetEnclosure, SecondJetEnclosure};
 use crate::space::{MapFault, SpaceMap};
 use scx_num::fmath as det;
+use scx_num::frame::Frame;
 use scx_num::interval::Ivl;
 use scx_num::math::Affine;
+use scx_num::units::Length;
 use scx_num::vector3d::Point3;
-use scx_surface::{Plane, Surface, Uv};
+use scx_num::vector3d::Vec3;
+use scx_surface::{Plane, Surface, Uv, VolumeMap};
 
 use crate::space::bend::{Limit, PARALLEL_TO_ROUNDING};
 use crate::space::law::{Law, bounded_sin_cos as sin_cos_certified};
@@ -829,6 +832,34 @@ impl SpaceMap for TwistMap {
         let z = square_at(plane, self.origin, self.col(2))?;
         let theta = self.angle_at(z);
         theta.is_finite().then(|| self.turned(theta))
+    }
+
+    /// Between the start and the end of an even twist, the kernel's twist: the same turn about
+    /// the same axis, `A z / L` at `z` along it, so one turn per `2 pi L / A`. A face there
+    /// with no exact image is then fitted to its image under that map by the kernel's certified
+    /// fit ([`scx_surface::InVolume`]). `None` for any other law, where the turn is rigid, or
+    /// for a box that runs past either end.
+    fn volume_over(&self, over: Box3) -> Option<VolumeMap> {
+        if !matches!(*self.profile, Law::Var) || self.start_angle != 0.0 {
+            return None;
+        }
+        let [_, _, z] = self.local_box(over)?;
+        let within = match self.piece {
+            Piece::Within => true,
+            Piece::Whole => z.lo >= -SLACK && z.hi <= self.length + SLACK,
+            Piece::Before | Piece::After => false,
+        };
+        if !within {
+            return None;
+        }
+        let pitch = 2.0 * core::f64::consts::PI * self.length / self.angle;
+        let frame = Frame::new(
+            Vec3::from_array(self.origin).to_point(),
+            Vec3::from_array(self.col(2)),
+            Vec3::from_array(self.col(0)),
+        )?;
+        let twist = scx_surface::Twist::new(frame, Length::from_mm(pitch)).ok()?;
+        Some(VolumeMap::Twist(twist))
     }
 
     /// A cylinder about the twist's own axis is its own image: each slice turns about the axis,

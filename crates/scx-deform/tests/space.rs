@@ -554,6 +554,62 @@ fn a_torus_inside_a_bend_closes_both_ways() {
     );
 }
 
+/// Between its ends an even twist is the kernel's twist: the two move every point alike, on
+/// an axis at a slant, and a box past an end has no closed form.
+#[test]
+fn an_even_twist_is_the_kernels_twist_between_its_ends() {
+    let (at, axis) = ([3.0, -2.0, 1.0], [0.3, 1.0, -0.4]);
+    let twist = TwistMap::new(at, axis, 50.0, 1.3).unwrap();
+    let inside: scx_deform::space::Box3 = [(-8.0, 8.0), (4.0, 30.0), (-6.0, 6.0)];
+    let Some(kernel) = twist.volume_over(inside) else {
+        panic!("no closed form inside the twist");
+    };
+    for i in 0..5 {
+        for j in 0..5 {
+            let p = scx_num::vector3d::Point3::new(
+                -6.0 + 3.0 * f64::from(i),
+                6.0 + 5.0 * f64::from(j),
+                -4.0 + 2.0 * f64::from(i + j) / 2.0,
+            );
+            let (ours, theirs) = (twist.map_point(p).unwrap(), kernel.map(p));
+            assert!(
+                ours.distance(theirs) < 1e-12,
+                "{p:?}: {ours:?} and {theirs:?}"
+            );
+        }
+    }
+    let past: scx_deform::space::Box3 = [(-8.0, 8.0), (40.0, 70.0), (-6.0, 6.0)];
+    assert!(twist.volume_over(past).is_none());
+    let eased = TwistMap::with_law(
+        at,
+        axis,
+        50.0,
+        1.3,
+        Law::eased(Continuity::Tangent, Continuity::Tangent),
+    )
+    .unwrap();
+    assert!(eased.volume_over(inside).is_none());
+}
+
+/// A bored block twisted whole: the bore's wall is the kernel's fit of its image, a plain net
+/// closed across its seam, and the twist keeps the volume.
+#[test]
+fn a_bore_inside_a_twist_is_a_closed_net_of_the_kernels_fit() {
+    use scx_nurbs_surface::ParamAxis;
+    let twist = TwistMap::new([0.0, SIZE[1] / 2.0, SIZE[2] / 2.0], X, SIZE[0], 0.8).unwrap();
+    let body = bored();
+    let out = run("twist bored", &body, &twist, &[], 0.01);
+    let walls = out
+        .faces()
+        .filter(|f| {
+            matches!(f.surface(), Surface::Nurbs(n)
+            if n.period(ParamAxis::U).is_some() || n.period(ParamAxis::V).is_some())
+        })
+        .count();
+    assert_eq!(walls, 1);
+    near(vol(&out), vol(&body), FIT);
+}
+
 /// Later features on a bent bore's wall: a drill across it, a slot through it, a twist and a
 /// second bend. Each was refused, or never ended, while the wall was a procedural face.
 #[test]
