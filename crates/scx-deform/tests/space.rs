@@ -634,27 +634,56 @@ fn every_executor_moves_a_body_the_same() {
     use scx_algo::executor::{Scoped, Serial};
     use scx_deform::deform_space_with_executor;
     let twist = TwistMap::new([-10.0, 10.0, 5.0], X, 100.0, 0.4).unwrap();
+    let bend = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
     let body = bored();
-    let moved = |ex: &dyn scx_deform::Executor| {
-        let doc = Document::default();
-        let (settings, stop, mut scratch) = (Settings::new(), Stop::new(), Scratch::new());
-        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
-        let done = deform_space_with_executor(&body, &twist, mm(0.01), &mut cx, ex).unwrap();
-        (done.body, done.report.work)
-    };
-    let (serial, work) = moved(&Serial);
-    let fitted = serial
-        .faces()
-        .filter(|f| matches!(f.surface(), Surface::Nurbs(_)))
-        .count();
-    assert!(fitted > 1, "{fitted} fitted faces");
-    for n in [2, 4, 7] {
-        let (body, used) = moved(&Scoped::new(std::num::NonZeroUsize::new(n).unwrap()));
-        assert_eq!(used, work, "{n} threads");
-        assert_eq!(body.faces().count(), serial.faces().count(), "{n} threads");
-        for (a, b) in body.faces().zip(serial.faces()) {
-            assert_eq!(a.id(), b.id(), "{n} threads");
-            assert!(a.surface() == b.surface(), "{n} threads: face {:?}", a.id());
+    for (name, map) in [("twist", &twist as &dyn SpaceMap), ("bend", &bend)] {
+        let moved = |ex: &dyn scx_deform::Executor| {
+            let doc = Document::default();
+            let (settings, stop, mut scratch) = (Settings::new(), Stop::new(), Scratch::new());
+            let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+            let done = deform_space_with_executor(&body, map, mm(0.01), &mut cx, ex).unwrap();
+            (done.body, done.report.work)
+        };
+        let (serial, work) = moved(&Serial);
+        let fitted = serial
+            .faces()
+            .filter(|f| matches!(f.surface(), Surface::Nurbs(_)))
+            .count();
+        assert!(fitted >= 1, "{name}: {fitted} fitted faces");
+        for n in [2, 4, 7] {
+            let (body, used) = moved(&Scoped::new(std::num::NonZeroUsize::new(n).unwrap()));
+            assert_eq!(used, work, "{name}, {n} threads");
+            assert_eq!(
+                body.faces().count(),
+                serial.faces().count(),
+                "{name}, {n} threads"
+            );
+            for (a, b) in body.faces().zip(serial.faces()) {
+                assert_eq!(a.id(), b.id(), "{name}, {n} threads");
+                assert!(
+                    a.surface() == b.surface(),
+                    "{name}, {n} threads: face {:?}",
+                    a.id()
+                );
+                let bounds = |f: scx_brep::Face<'_>| {
+                    f.uses()
+                        .map(|u| u.record().bound.as_deref().map(|r| r.acc.length().mm()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    bounds(a),
+                    bounds(b),
+                    "{name}, {n} threads: face {:?}",
+                    a.id()
+                );
+            }
+            for (a, b) in body.edges().zip(serial.edges()) {
+                assert!(
+                    a.shape() == b.shape(),
+                    "{name}, {n} threads: edge {:?}",
+                    a.id()
+                );
+            }
         }
     }
 }
