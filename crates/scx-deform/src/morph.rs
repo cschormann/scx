@@ -1799,16 +1799,27 @@ pub fn morph(
     aim: Length,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, MorphError> {
-    moved(body, map, faces, aim, false, cx)
+    moved(
+        body,
+        map,
+        faces,
+        aim,
+        false,
+        &scx_algo::executor::Serial,
+        cx,
+    )
 }
 
 /// [`morph`] by any map ([`Moves`]); `exact` takes the map's exact images of faces and edges.
+/// The chosen faces are fitted by `executor`, each on its own; the body is the same whatever
+/// it runs them on.
 pub(crate) fn moved(
     body: &Brep,
-    map: &impl Moves,
+    map: &(impl Moves + Sync),
     faces: Faces<'_>,
     aim: Length,
     exact: bool,
+    executor: &dyn scx_algo::executor::Executor,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, MorphError> {
     let refused = MorphError::Refused;
@@ -1956,61 +1967,51 @@ pub(crate) fn moved(
     let mut remade: Vec<(FaceId, Surface)> = Vec::new();
     // The similarity an edge moves by, from a face it bounds.
     let mut motions: Vec<Option<Affine>> = vec![None; ne];
-    for f in body.faces() {
+    // Each chosen face is fitted on its own, by the executor, with a budget of what is left;
+    // the results are taken in face order, so every executor gives the same body.
+    let left = budget.remaining();
+    let one = |f: scx_brep::Face<'_>| -> Result<(Image, u64), MorphError> {
+        let mut budget = Budget::new(left);
+        let image = face_image(f, map, exact, zone, fit_aim, &mut budget, cx.stop)?;
+        Ok((image, budget.used()))
+    };
+    let chosen_faces: Vec<_> = body.faces().filter(|f| is_chosen(f.id())).collect();
+    let images = scx_algo::executor::map(executor, chosen_faces.len(), |i| {
+        chosen_faces.get(i).map(|&f| one(f))
+    })
+    .ok_or(MorphError::Defect(MorphDefect::Fit))?;
+    for (f, image) in chosen_faces.iter().zip(images) {
+        let (image, used) = image.ok_or(MorphError::Defect(MorphDefect::Fit))??;
+        budget.charge(used)?;
         let id = f.id();
-        if !is_chosen(id) {
-            continue;
-        }
-        let side = map.one_side(f);
-        let side = side.as_deref().map(crate::space::Space);
-        let known = || match &side {
-            Some(m) => exact_face(f, m, zone),
-            None => exact_face(f, map, zone),
-        };
-        if exact && let Some((s, uv, motion)) = known() {
-            if motion.is_some() {
-                for u in f.uses() {
-                    if let Some(m) = motions.get_mut(u.edge().id().index()) {
-                        *m = motion;
+        match image {
+            Image::Fitted(s) => surfaces.push((id, s)),
+            Image::Exact {
+                surface,
+                same_uv,
+                motion,
+            } => {
+                if motion.is_some() {
+                    for u in f.uses() {
+                        if let Some(m) = motions.get_mut(u.edge().id().index()) {
+                            *m = motion;
+                        }
                     }
                 }
+                if same_uv {
+                    surfaces.push((
+                        id,
+                        Refit {
+                            fit: surface,
+                            miss: 0.0,
+                            proved: true,
+                        },
+                    ));
+                } else {
+                    remade.push((id, surface));
+                }
             }
-            if uv == Uv::Same {
-                surfaces.push((
-                    id,
-                    Refit {
-                        fit: s,
-                        miss: 0.0,
-                        proved: true,
-                    },
-                ));
-            } else {
-                remade.push((id, s));
-            }
-            continue;
         }
-        let dom = f
-            .uv_box()
-            .ok_or_else(|| refused(MorphRefusal::NoDomain { face: id }))?;
-        // The kernel's image is a rule too: the fallback that fits every face skips it.
-        if exact && let Some(s) = kernel_fit(f, map, zone, dom, fit_aim, &mut budget, cx.stop)? {
-            surfaces.push((id, s));
-            continue;
-        }
-        let ours = match &side {
-            Some(m) => match refit_surface(f.surface(), dom, m, fit_aim, &mut budget, cx.stop) {
-                // The piece does not run on as far as the rectangle.
-                Err(MorphError::Refused(_)) => None,
-                done => done?,
-            },
-            None => None,
-        };
-        let s = match ours {
-            Some(s) => s,
-            None => refit_surface(f.surface(), dom, map, fit_aim, &mut budget, cx.stop)?
-                .ok_or_else(|| refused(MorphRefusal::FaceFit { face: id }))?,
-        };
-        surfaces.push((id, s));
     }
     let mut curves: Vec<Option<Curve>> = vec![None; ne];
     for e in body.edges() {
@@ -2244,6 +2245,75 @@ pub(crate) fn moved(
         .map_err(|_| MorphError::Defect(MorphDefect::Pcurve { face: id }))?;
     }
     finished(draft, cx, budget.used())
+}
+
+/// A chosen face's new surface in [`moved`]: its exact image where `exact` and the map has
+/// one ([`exact_face`]), else the kernel's fit of its image ([`kernel_fit`]), else fitted
+/// through the map's smooth piece over the face and then through the map
+/// ([`refit_surface`]).
+enum Image {
+    /// The exact image; `same_uv`: in the face's own uv, so its pcurves stand; `motion`: the
+    /// similarity its edges move by, where the map is one all over the face.
+    Exact {
+        surface: Surface,
+        same_uv: bool,
+        motion: Option<Affine>,
+    },
+    /// A fit of the image, within the aim.
+    Fitted(Refit<Surface>),
+}
+
+/// Face `f`'s [`Image`] under `map`, each fit within `fit_aim`, charged to `budget`.
+///
+/// # Errors
+///
+/// As [`moved`]'s fits: [`MorphRefusal::NoDomain`], [`MorphRefusal::FaceFit`], the budget, the
+/// stop flag and the fits' defects.
+fn face_image(
+    f: scx_brep::Face<'_>,
+    map: &(impl Moves + Sync),
+    exact: bool,
+    zone: f64,
+    fit_aim: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Image, MorphError> {
+    let refused = MorphError::Refused;
+    let id = f.id();
+    let side = map.one_side(f);
+    let side = side.as_deref().map(crate::space::Space);
+    let known = || match &side {
+        Some(m) => exact_face(f, m, zone),
+        None => exact_face(f, map, zone),
+    };
+    if exact && let Some((surface, uv, motion)) = known() {
+        return Ok(Image::Exact {
+            surface,
+            same_uv: uv == Uv::Same,
+            motion,
+        });
+    }
+    let dom = f
+        .uv_box()
+        .ok_or_else(|| refused(MorphRefusal::NoDomain { face: id }))?;
+    // The kernel's image is a rule too: the fallback that fits every face skips it.
+    if exact && let Some(s) = kernel_fit(f, map, zone, dom, fit_aim, budget, stop)? {
+        return Ok(Image::Fitted(s));
+    }
+    let ours = match &side {
+        Some(m) => match refit_surface(f.surface(), dom, m, fit_aim, budget, stop) {
+            // The piece does not run on as far as the rectangle.
+            Err(MorphError::Refused(_)) => None,
+            done => done?,
+        },
+        None => None,
+    };
+    let s = match ours {
+        Some(s) => s,
+        None => refit_surface(f.surface(), dom, map, fit_aim, budget, stop)?
+            .ok_or_else(|| refused(MorphRefusal::FaceFit { face: id }))?,
+    };
+    Ok(Image::Fitted(s))
 }
 
 /// Face `f`'s image under `map` as the net of the kernel's certified fit of it

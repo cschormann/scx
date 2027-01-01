@@ -627,6 +627,38 @@ fn a_bent_bores_wall_takes_later_features() {
     );
 }
 
+/// The faces are fitted by the caller's executor, each on its own, and the body is the same
+/// whatever it runs them on: the same surfaces, in the same order, with the same budget used.
+#[test]
+fn every_executor_moves_a_body_the_same() {
+    use scx_algo::executor::{Scoped, Serial};
+    use scx_deform::deform_space_with_executor;
+    let twist = TwistMap::new([-10.0, 10.0, 5.0], X, 100.0, 0.4).unwrap();
+    let body = bored();
+    let moved = |ex: &dyn scx_deform::Executor| {
+        let doc = Document::default();
+        let (settings, stop, mut scratch) = (Settings::new(), Stop::new(), Scratch::new());
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let done = deform_space_with_executor(&body, &twist, mm(0.01), &mut cx, ex).unwrap();
+        (done.body, done.report.work)
+    };
+    let (serial, work) = moved(&Serial);
+    let fitted = serial
+        .faces()
+        .filter(|f| matches!(f.surface(), Surface::Nurbs(_)))
+        .count();
+    assert!(fitted > 1, "{fitted} fitted faces");
+    for n in [2, 4, 7] {
+        let (body, used) = moved(&Scoped::new(std::num::NonZeroUsize::new(n).unwrap()));
+        assert_eq!(used, work, "{n} threads");
+        assert_eq!(body.faces().count(), serial.faces().count(), "{n} threads");
+        for (a, b) in body.faces().zip(serial.faces()) {
+            assert_eq!(a.id(), b.id(), "{n} threads");
+            assert!(a.surface() == b.surface(), "{n} threads: face {:?}", a.id());
+        }
+    }
+}
+
 /// Limits at a slant to the body cut its faces into shapes whose uv rectangles reach past them.
 #[test]
 fn a_twist_and_a_taper_at_a_slant_to_the_body_end_inside_it() {
