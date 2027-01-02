@@ -610,6 +610,52 @@ fn a_bore_inside_a_twist_is_a_closed_net_of_the_kernels_fit() {
     near(vol(&out), vol(&body), FIT);
 }
 
+/// A bar twisted whole, then bent: the twist's nets go through the bend by `refit_surface`, and
+/// stay small. Sent to the kernel's fit, the bend took a minute and made nets of up to 331 x 13.
+#[test]
+fn a_twisted_bars_nets_stay_small_through_a_bend() {
+    let bar = made::block(
+        &Frame::WORLD,
+        [40.0, 10.0, 10.0].map(mm),
+        &Document::default(),
+    )
+    .unwrap()
+    .body;
+    let b = bar.bounding_box().unwrap();
+    let (lo, hi) = (b.min(), b.max());
+    let mid = [
+        (lo.x + hi.x) / 2.0,
+        (lo.y + hi.y) / 2.0,
+        (lo.z + hi.z) / 2.0,
+    ];
+    let twist = TwistMap::new(
+        [lo.x, mid[1], mid[2]],
+        X,
+        40.0,
+        core::f64::consts::FRAC_PI_2,
+    )
+    .unwrap();
+    let twisted = run("twist bar", &bar, &twist, &[], 0.01);
+    let bend = BendMap::new(mid, Z, Y, 40.0).unwrap();
+    let bent = run("bend twisted bar", &twisted, &bend, &[], 0.01);
+    let most = bent
+        .faces()
+        .filter_map(|f| match f.surface() {
+            Surface::Nurbs(n) => Some(n.points().nrows() * n.points().ncols()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        most > 0 && most <= 400,
+        "the largest net has {most} control points"
+    );
+    // The twist keeps each section and its centroid on the bar's axis, so by Pappus the bend
+    // gives the twisted bar the volume it gives the straight one.
+    let straight = run("bend bar", &bar, &bend, &[], 0.01);
+    near(vol(&bent), vol(&straight), FIT);
+}
+
 /// Later features on a bent bore's wall: a drill across it, a slot through it, a twist and a
 /// second bend. Each was refused, or never ended, while the wall was a procedural face.
 #[test]
