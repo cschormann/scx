@@ -835,12 +835,22 @@ impl SpaceMap for TwistMap {
     }
 
     /// Between the start and the end of an even twist, the kernel's twist: the same turn about
-    /// the same axis, `A z / L` at `z` along it, so one turn per `2 pi L / A`. A face there
-    /// with no exact image is then fitted to its image under that map by the kernel's certified
-    /// fit ([`scx_surface::InVolume`]). `None` for any other law, where the turn is rigid, or
-    /// for a box that runs past either end.
+    /// the same axis, `A (z / L + c)` at `z` along it, so one turn per `2 pi L / A`, and none
+    /// at `z = -c L`. The law is `u`, or `u + c` for a steady twist, which turns by nothing at
+    /// its zero rather than at its start. A face there with no exact image is then fitted to
+    /// its image under that map by the kernel's certified fit ([`scx_surface::InVolume`]).
+    /// `None` for any other law, where the turn is rigid, or for a box that runs past either
+    /// end.
     fn volume_over(&self, over: Box3) -> Option<VolumeMap> {
-        if !matches!(*self.profile, Law::Var) || self.start_angle != 0.0 {
+        let shift = match &*self.profile {
+            Law::Var => 0.0,
+            Law::Add(a, b) => match (&**a, &**b) {
+                (Law::Var, Law::Const(c)) | (Law::Const(c), Law::Var) => *c,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if !shift.is_finite() {
             return None;
         }
         let [_, _, z] = self.local_box(over)?;
@@ -853,8 +863,10 @@ impl SpaceMap for TwistMap {
             return None;
         }
         let pitch = 2.0 * core::f64::consts::PI * self.length / self.angle;
+        // Where the twist turns by nothing, on its axis.
+        let zero = combine(&[(1.0, self.origin), (-shift * self.length, self.col(2))]);
         let frame = Frame::new(
-            Vec3::from_array(self.origin).to_point(),
+            Vec3::from_array(zero).to_point(),
             Vec3::from_array(self.col(2)),
             Vec3::from_array(self.col(0)),
         )?;
