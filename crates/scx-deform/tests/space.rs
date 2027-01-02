@@ -496,6 +496,137 @@ fn a_bores_moved_wall_still_closes_on_itself() {
     assert!(closed);
 }
 
+/// The wall of a bore bent whole, which has no exact image, as the net of the kernel's
+/// certified fit, closed across its seam: one plain net with a period, no procedural face, and
+/// its edges' gaps certified within the aim.
+fn bent_bore(aim: f64) -> Brep {
+    let map = BendMap::new([30.0, 0.0, 0.0], Z, Y, 40.0).unwrap();
+    run("bend bored", &bored(), &map, &[], aim)
+}
+
+/// The wall of a bore inside a bend is the kernel's fit of its image, kept as a plain net that
+/// closes across the seam, and its edges' gaps are certified within the aim.
+#[test]
+fn a_bore_inside_a_bend_is_a_closed_net_of_the_kernels_fit() {
+    use scx_nurbs_surface::ParamAxis;
+    let aim = 0.01;
+    let out = bent_bore(aim);
+    assert!(
+        !out.faces()
+            .any(|f| matches!(f.surface(), Surface::Procedural(_)))
+    );
+    let walls: Vec<_> = out
+        .faces()
+        .filter(|f| {
+            matches!(f.surface(), Surface::Nurbs(n)
+            if n.period(ParamAxis::U).is_some() || n.period(ParamAxis::V).is_some())
+        })
+        .collect();
+    assert_eq!(walls.len(), 1);
+    for u in walls.iter().flat_map(|f| f.uses()) {
+        let r = u.record().bound.as_deref().copied().unwrap();
+        assert!(matches!(r.basis, Basis::Certified(_)), "{r:?}");
+        assert!(r.acc.length().mm() < aim, "{r:?}");
+    }
+}
+
+/// A whole torus inside a bend closes in both directions: its one face is a plain net with a
+/// period each way, and the moved body passes the contract and the checks.
+#[test]
+fn a_torus_inside_a_bend_closes_both_ways() {
+    use scx_nurbs_surface::ParamAxis;
+    let torus = made::torus(&Frame::WORLD, mm(20.0), mm(5.0), &Document::default())
+        .unwrap()
+        .body;
+    let map = BendMap::new([0.0, 0.0, 0.0], Z, Y, 60.0).unwrap();
+    let out = run("bend torus", &torus, &map, &[], 0.01);
+    let nets: Vec<_> = out
+        .faces()
+        .filter_map(|f| match f.surface() {
+            Surface::Nurbs(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nets.len(), 1, "{} faces", out.faces().count());
+    assert!(
+        nets.iter()
+            .all(|n| n.period(ParamAxis::U).is_some() && n.period(ParamAxis::V).is_some())
+    );
+}
+
+/// Later features on a bent bore's wall: a drill across it, a slot through it, a twist and a
+/// second bend. Each was refused, or never ended, while the wall was a procedural face.
+#[test]
+fn a_bent_bores_wall_takes_later_features() {
+    let bent = bent_bore(0.01);
+    let wall = bent
+        .faces()
+        .find(|f| matches!(f.surface(), Surface::Nurbs(_)))
+        .and_then(scx_brep::Face::bounding_box)
+        .unwrap();
+    let (lo, hi) = (wall.min(), wall.max());
+    let (cx, cy, half) = (
+        (lo.x + hi.x) / 2.0,
+        (lo.y + hi.y) / 2.0,
+        (hi.x - lo.x) / 2.0,
+    );
+    let cylinder = |at: [f64; 3], along: [f64; 3], r: f64, h: f64| {
+        let x = if along[0].abs() > 0.9 { Y } else { X };
+        let frame = Frame::new(
+            Vec3::new(at[0], at[1], at[2]).to_point(),
+            Vec3::new(along[0], along[1], along[2]),
+            Vec3::new(x[0], x[1], x[2]),
+        )
+        .unwrap();
+        made::cylinder(&frame, mm(r), mm(h), &Document::default())
+            .unwrap()
+            .body
+    };
+    let before = vol(&bent);
+    let cut = |name: &str, tool: &Brep| {
+        let out = judged(name, |cx| {
+            boolean(&bent, tool, BooleanOp::Subtract, cx)
+                .map(|d| d.body)
+                .map_err(|e| panic!("{name}: {e:?}"))
+        });
+        let after = vol(&out);
+        assert!(after < before, "{name}: {after} from {before}");
+    };
+    cut(
+        "drill across the wall",
+        &cylinder([cx + half, cy, lo.z - 5.0], Z, 1.0, hi.z - lo.z + 10.0),
+    );
+    cut(
+        "slot through the wall",
+        &cylinder(
+            [cx - half - 3.0, cy, (lo.z + hi.z) / 2.0],
+            X,
+            0.5,
+            2.0 * half + 6.0,
+        ),
+    );
+    let whole = bent.bounding_box().unwrap();
+    let (wlo, whi) = (
+        whole.min().to_vec().to_array(),
+        whole.max().to_vec().to_array(),
+    );
+    let mid = [0, 1, 2].map(|i| (wlo[i] + whi[i]) / 2.0);
+    let twist = TwistMap::new(mid, X, 100.0, 0.5).unwrap();
+    let cuts = twist.cut_planes(wlo, whi);
+    near(
+        vol(&run("twist after bend", &bent, &twist, &cuts, 0.01)),
+        before,
+        1e-3,
+    );
+    let again = BendMap::new(mid, Z, X, 60.0).unwrap();
+    let twice = run("second bend", &bent, &again, &[], 0.01);
+    assert!(
+        !twice
+            .faces()
+            .any(|f| matches!(f.surface(), Surface::Procedural(_)))
+    );
+}
+
 /// Limits at a slant to the body cut its faces into shapes whose uv rectangles reach past them.
 #[test]
 fn a_twist_and_a_taper_at_a_slant_to_the_body_end_inside_it() {

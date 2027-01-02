@@ -133,6 +133,15 @@ pub trait SpaceMap: Sync {
         None
     }
 
+    /// The closed-form map this one is all over `over`, where it is one there: a face inside
+    /// `over` with no exact image is then fitted to its image under that map by the kernel's
+    /// certified fit ([`scx_surface::InVolume`]), not sampled through this one. `None` by
+    /// default.
+    fn volume_over(&self, over: Box3) -> Option<VolumeMap> {
+        let _ = over;
+        None
+    }
+
     /// The planes the map's rate jumps at that cross `over`: a face across one is to be split
     /// there before it is moved. None for a smooth map.
     fn creases(&self, over: Box3) -> Vec<Plane> {
@@ -375,6 +384,10 @@ impl Moves for Space<'_> {
         over: &Extent3d,
     ) -> Option<(Surface, Uv)> {
         self.0.exact_surface(surface, near, box_of(over))
+    }
+
+    fn volume_over(&self, over: &Extent3d) -> Option<VolumeMap> {
+        self.0.volume_over(box_of(over))
     }
 
     fn one_side(&self, face: scx_brep::Face<'_>) -> Option<Box<dyn SpaceMap>> {
