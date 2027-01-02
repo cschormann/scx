@@ -589,6 +589,16 @@ fn an_even_twist_is_the_kernels_twist_between_its_ends() {
     )
     .unwrap();
     assert!(eased.volume_over(inside).is_none());
+    // Eased at neither end, as SolidCraft builds its default twist: the even law.
+    let plain = TwistMap::with_law(
+        at,
+        axis,
+        50.0,
+        1.3,
+        Law::eased(Continuity::Position, Continuity::Position),
+    )
+    .unwrap();
+    assert!(plain.volume_over(inside).is_some());
 }
 
 /// A bored block twisted whole: the bore's wall is the kernel's fit of its image, a plain net

@@ -382,9 +382,10 @@ impl Law {
     #[must_use]
     pub fn eased(start: Continuity, end: Continuity) -> Self {
         use Continuity::{Curvature as C, Position as P, Tangent as T};
-        // Coefficients of u^0..u^5.
+        // Coefficients of u^0..u^5. Both ends plain give `Var` itself, so whatever asks for
+        // the even law finds it.
         let c: [f64; 6] = match (start, end) {
-            (P, P) => [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            (P, P) => return Self::Var,
             (T, P) => [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
             (P, T) => [0.0, 2.0, -1.0, 0.0, 0.0, 0.0],
             (T, T) => [0.0, 0.0, 3.0, -2.0, 0.0, 0.0],
