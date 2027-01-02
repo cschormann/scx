@@ -49,7 +49,8 @@ pub use morph::{
     UvMatch, morph,
 };
 
-pub use space::{MapFault, SpaceMap, deform_space};
+pub use scx_algo::executor::Executor;
+pub use space::{MapFault, SpaceMap, deform_space, deform_space_with_executor};
 
 use core::fmt;
 use std::sync::Arc;

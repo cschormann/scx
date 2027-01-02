@@ -425,6 +425,23 @@ pub fn deform_space(
     aim: Length,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, MorphError> {
+    deform_space_with_executor(body, map, aim, cx, &scx_algo::executor::Serial)
+}
+
+/// As [`deform_space`], with the faces fitted by the caller's executor, each on its own with
+/// the budget left when the fits start; what they used is then charged in face order. The
+/// body is the same whatever the executor runs them on.
+///
+/// # Errors
+///
+/// As [`deform_space`].
+pub fn deform_space_with_executor(
+    body: &Brep,
+    map: &dyn SpaceMap,
+    aim: Length,
+    cx: &mut Cx<'_>,
+    executor: &dyn scx_algo::executor::Executor,
+) -> Result<Done<NoItems>, MorphError> {
     let points: Vec<Point3> = body.edges().flat_map(|e| along(e.shape())).collect();
     map.check(&points)
         .map_err(|e| MorphError::Refused(MorphRefusal::Map(e)))?;
@@ -443,12 +460,12 @@ pub fn deform_space(
             Err(_) => {}
         }
     }
-    match moved(body, &Space(map), Faces::All, aim, true, cx) {
+    match moved(body, &Space(map), Faces::All, aim, true, executor, cx) {
         Err(MorphError::Refused(MorphRefusal::Map(e))) => {
             Err(MorphError::Refused(MorphRefusal::Map(e)))
         }
         Err(MorphError::Refused(_) | MorphError::Defect(_)) => {
-            moved(body, &Space(map), Faces::All, aim, false, cx)
+            moved(body, &Space(map), Faces::All, aim, false, executor, cx)
         }
         done => done,
     }

@@ -1799,16 +1799,27 @@ pub fn morph(
     aim: Length,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, MorphError> {
-    moved(body, map, faces, aim, false, cx)
+    moved(
+        body,
+        map,
+        faces,
+        aim,
+        false,
+        &scx_algo::executor::Serial,
+        cx,
+    )
 }
 
 /// [`morph`] by any map ([`Moves`]); `exact` takes the map's exact images of faces and edges.
+/// The chosen faces are fitted by `executor`, each on its own; the body is the same whatever
+/// it runs them on.
 pub(crate) fn moved(
     body: &Brep,
-    map: &impl Moves,
+    map: &(impl Moves + Sync),
     faces: Faces<'_>,
     aim: Length,
     exact: bool,
+    executor: &dyn scx_algo::executor::Executor,
     cx: &mut Cx<'_>,
 ) -> Result<Done<NoItems>, MorphError> {
     let refused = MorphError::Refused;
@@ -1956,71 +1967,63 @@ pub(crate) fn moved(
     let mut remade: Vec<(FaceId, Surface)> = Vec::new();
     // The similarity an edge moves by, from a face it bounds.
     let mut motions: Vec<Option<Affine>> = vec![None; ne];
-    for f in body.faces() {
+    // Each chosen face is fitted on its own, by the executor, with a budget of what is left;
+    // the results are taken in face order, so every executor gives the same body.
+    let left = budget.remaining();
+    let one = |f: scx_brep::Face<'_>| -> Result<(Image, u64), MorphError> {
+        let mut budget = Budget::new(left);
+        let image = face_image(f, map, exact, zone, fit_aim, &mut budget, cx.stop)?;
+        Ok((image, budget.used()))
+    };
+    let chosen_faces: Vec<_> = body.faces().filter(|f| is_chosen(f.id())).collect();
+    let images = scx_algo::executor::map(executor, chosen_faces.len(), |i| {
+        chosen_faces.get(i).map(|&f| one(f))
+    })
+    .ok_or(MorphError::Defect(MorphDefect::Fit))?;
+    for (f, image) in chosen_faces.iter().zip(images) {
+        let (image, used) = image.ok_or(MorphError::Defect(MorphDefect::Fit))??;
+        budget.charge(used)?;
         let id = f.id();
-        if !is_chosen(id) {
-            continue;
-        }
-        let side = map.one_side(f);
-        let side = side.as_deref().map(crate::space::Space);
-        let known = || match &side {
-            Some(m) => exact_face(f, m, zone),
-            None => exact_face(f, map, zone),
-        };
-        if exact && let Some((s, uv, motion)) = known() {
-            if motion.is_some() {
-                for u in f.uses() {
-                    if let Some(m) = motions.get_mut(u.edge().id().index()) {
-                        *m = motion;
+        match image {
+            Image::Fitted(s) => surfaces.push((id, s)),
+            Image::Exact {
+                surface,
+                same_uv,
+                motion,
+            } => {
+                if motion.is_some() {
+                    for u in f.uses() {
+                        if let Some(m) = motions.get_mut(u.edge().id().index()) {
+                            *m = motion;
+                        }
                     }
                 }
+                if same_uv {
+                    surfaces.push((
+                        id,
+                        Refit {
+                            fit: surface,
+                            miss: 0.0,
+                            proved: true,
+                        },
+                    ));
+                } else {
+                    remade.push((id, surface));
+                }
             }
-            if uv == Uv::Same {
-                surfaces.push((
-                    id,
-                    Refit {
-                        fit: s,
-                        miss: 0.0,
-                        proved: true,
-                    },
-                ));
-            } else {
-                remade.push((id, s));
-            }
-            continue;
         }
-        let dom = f
-            .uv_box()
-            .ok_or_else(|| refused(MorphRefusal::NoDomain { face: id }))?;
-        // The kernel's image is a rule too: the fallback that fits every face skips it.
-        if exact && let Some(s) = kernel_fit(f, map, zone, dom, fit_aim, &mut budget, cx.stop)? {
-            surfaces.push((id, s));
-            continue;
-        }
-        let ours = match &side {
-            Some(m) => match refit_surface(f.surface(), dom, m, fit_aim, &mut budget, cx.stop) {
-                // The piece does not run on as far as the rectangle.
-                Err(MorphError::Refused(_)) => None,
-                done => done?,
-            },
-            None => None,
-        };
-        let s = match ours {
-            Some(s) => s,
-            None => refit_surface(f.surface(), dom, map, fit_aim, &mut budget, cx.stop)?
-                .ok_or_else(|| refused(MorphRefusal::FaceFit { face: id }))?,
-        };
-        surfaces.push((id, s));
     }
     let mut curves: Vec<Option<Curve>> = vec![None; ne];
-    for e in body.edges() {
+    // Each moved edge is fitted on its own, by the executor, as the faces were.
+    let left = budget.remaining();
+    let fit_edge = |e: scx_brep::Edge<'_>| -> Result<(Option<EdgeImage>, u64), MorphError> {
         let i = e.id().index();
         if !moves(i) {
-            continue;
+            return Ok((None, 0));
         }
         let g = e.geometry();
         let EdgeShape::Curve { curve, interval } = &g.shape else {
-            continue;
+            return Ok((None, 0));
         };
         if exact {
             let own = || {
@@ -2031,11 +2034,7 @@ pub(crate) fn moved(
                 && let Ok((c, shift)) = curve.transformed(&a)
                 && shift == scx_curve::ParamShift::NONE
             {
-                if let (Some(slot), Some(p)) = (curves.get_mut(i), proved.get_mut(i)) {
-                    *slot = Some(c);
-                    *p = true;
-                }
-                continue;
+                return Ok((Some(EdgeImage::Moved(c)), 0));
             }
         }
         let [a, b] = g.ends;
@@ -2043,108 +2042,153 @@ pub(crate) fn moved(
         let [Some(a), Some(b)] = ends else {
             return Err(MorphError::Defect(MorphDefect::Fit));
         };
+        let mut budget = Budget::new(left);
         let c = refit_curve(curve, *interval, [a, b], map, fit_aim, &mut budget, cx.stop)?
             .ok_or_else(|| refused(MorphRefusal::EdgeFit { edge: e.id() }))?;
-        if let (Some(slot), Some(mm), Some(p)) =
-            (curves.get_mut(i), miss.get_mut(i), proved.get_mut(i))
-        {
-            *slot = Some(c.fit);
-            *mm = c.miss;
-            *p = c.proved;
+        Ok((Some(EdgeImage::Fitted(c)), budget.used()))
+    };
+    let all_edges: Vec<_> = body.edges().collect();
+    let fitted = scx_algo::executor::map(executor, all_edges.len(), |k| {
+        all_edges.get(k).map(|&e| fit_edge(e))
+    })
+    .ok_or(MorphError::Defect(MorphDefect::Fit))?;
+    for (e, fitted) in all_edges.iter().zip(fitted) {
+        let (image, used) = fitted.ok_or(MorphError::Defect(MorphDefect::Fit))??;
+        budget.charge(used)?;
+        let i = e.id().index();
+        match image {
+            None => {}
+            Some(EdgeImage::Moved(c)) => {
+                if let (Some(slot), Some(p)) = (curves.get_mut(i), proved.get_mut(i)) {
+                    *slot = Some(c);
+                    *p = true;
+                }
+            }
+            Some(EdgeImage::Fitted(c)) => {
+                if let (Some(slot), Some(mm), Some(p)) =
+                    (curves.get_mut(i), miss.get_mut(i), proved.get_mut(i))
+                {
+                    *slot = Some(c.fit);
+                    *mm = c.miss;
+                    *p = c.proved;
+                }
+            }
         }
     }
 
-    // The gaps of the chosen faces' kept pcurves on the new surfaces.
+    // The gaps of the chosen faces' kept pcurves on the new surfaces, each face's read on its
+    // own by the executor: its uses' bounds, and for each use its edge, how far the edge may
+    // reach and whether that is certified.
     let mut bounds: Vec<(FaceId, Vec<Option<Arc<Recorded>>>)> = Vec::new();
     let mut reach = vec![0.0f64; ne];
     // Whether every use of an edge is certified.
     let mut sure = vec![true; ne];
-    for (id, fit) in &surfaces {
-        let (s, sm) = (&fit.fit, fit.miss);
-        let Some(f) = body.face(*id) else { continue };
-        let mut b = Vec::new();
-        for u in f.uses() {
-            let edge = u.edge();
-            let i = edge.id().index();
-            let old = u
-                .record()
-                .bound
-                .as_ref()
-                .map_or(zone, |r| r.acc.length().mm().max(zone));
-            let em = miss.get(i).copied().unwrap_or(0.0);
-            let curve = curves.get(i).and_then(Option::as_ref);
-            let gap_refused = || {
-                refused(MorphRefusal::Gap {
-                    face: *id,
-                    edge: edge.id(),
-                })
+    let left = budget.remaining();
+    #[allow(clippy::type_complexity)]
+    let gaps_of =
+        |id: &FaceId,
+         fit: &Refit<Surface>|
+         -> Result<(Vec<Option<Arc<Recorded>>>, Vec<(usize, f64, bool)>, u64), MorphError> {
+            let mut budget = Budget::new(left);
+            let mut marks = Vec::new();
+            let (s, sm) = (&fit.fit, fit.miss);
+            let Some(f) = body.face(*id) else {
+                return Ok((Vec::new(), Vec::new(), 0));
             };
-            let (gap, pcurve) = match (&u.record().geom, &edge.geometry().shape) {
-                (
-                    UseGeom::Pcurve {
-                        curve: pc,
-                        interval,
-                    },
-                    EdgeShape::Curve { curve: c0, .. },
-                ) => {
-                    let c = curve.unwrap_or(c0);
-                    (gap(s, pc, c, *interval), Some((pc, c, *interval)))
+            let mut b = Vec::new();
+            for u in f.uses() {
+                let edge = u.edge();
+                let i = edge.id().index();
+                let old = u
+                    .record()
+                    .bound
+                    .as_ref()
+                    .map_or(zone, |r| r.acc.length().mm().max(zone));
+                let em = miss.get(i).copied().unwrap_or(0.0);
+                let curve = curves.get(i).and_then(Option::as_ref);
+                let gap_refused = || {
+                    refused(MorphRefusal::Gap {
+                        face: *id,
+                        edge: edge.id(),
+                    })
+                };
+                let (gap, pcurve) = match (&u.record().geom, &edge.geometry().shape) {
+                    (
+                        UseGeom::Pcurve {
+                            curve: pc,
+                            interval,
+                        },
+                        EdgeShape::Curve { curve: c0, .. },
+                    ) => {
+                        let c = curve.unwrap_or(c0);
+                        (gap(s, pc, c, *interval), Some((pc, c, *interval)))
+                    }
+                    (UseGeom::Point(uv), _) => (
+                        point_of(u.start().id())
+                            .map_or(f64::INFINITY, |p| s.point(*uv).distance(p)),
+                        None,
+                    ),
+                    _ => (0.0, None),
+                };
+                if gap.is_nan() || gap > aim {
+                    return Err(gap_refused());
                 }
-                (UseGeom::Point(uv), _) => (
-                    point_of(u.start().id()).map_or(f64::INFINITY, |p| s.point(*uv).distance(p)),
-                    None,
-                ),
-                _ => (0.0, None),
-            };
-            if gap.is_nan() || gap > aim {
-                return Err(gap_refused());
+                let cur = gap.max(sm + em + old);
+                let edge_sure = proved.get(i).copied().unwrap_or(false);
+                // A bound that is not certified needs only the aim's verdict (a gap proved past
+                // the aim is refused); `cur` is tried first only where the bound can be.
+                let allowances = [cur, aim];
+                let allowances = if fit.proved && edge_sure {
+                    &allowances[..]
+                } else {
+                    &allowances[1..]
+                };
+                // The bound proved: `cur`, or past it within the aim; `None` where undecided.
+                let shown = match (&u.record().geom, pcurve) {
+                    (_, Some((pc, c, over))) => {
+                        match gap_within(s, pc, c, over, allowances, &mut budget, cx.stop)? {
+                            Gap::Within(mm) => Some(mm),
+                            Gap::Past => return Err(gap_refused()),
+                            Gap::Undecided => None,
+                        }
+                    }
+                    (UseGeom::Point(uv), None) => point_of(u.start().id()).and_then(|p| {
+                        let d = jet1_at(s, uv.x, uv.y)?.p - lift(p);
+                        let d = d.norm();
+                        (d.is_finite() && d.hi <= cur).then_some(cur)
+                    }),
+                    _ => Some(cur),
+                };
+                let bound = match shown {
+                    Some(mm) if fit.proved && edge_sure => {
+                        marks.push((i, mm, true));
+                        certified(mm, u.record().bound.as_ref().map(|r| r.basis))?
+                    }
+                    _ => {
+                        // A gap only read at samples may peak between them.
+                        let cur = cur.max(gap * PEAK_MARGIN);
+                        marks.push((i, cur, false));
+                        sampled(cur)?
+                    }
+                };
+                b.push(Some(bound));
             }
-            let cur = gap.max(sm + em + old);
-            let edge_sure = proved.get(i).copied().unwrap_or(false);
-            // A bound that is not certified needs only the aim's verdict (a gap proved past
-            // the aim is refused); `cur` is tried first only where the bound can be.
-            let allowances = [cur, aim];
-            let allowances = if fit.proved && edge_sure {
-                &allowances[..]
-            } else {
-                &allowances[1..]
-            };
-            // The bound proved: `cur`, or past it within the aim; `None` where undecided.
-            let shown = match (&u.record().geom, pcurve) {
-                (_, Some((pc, c, over))) => {
-                    match gap_within(s, pc, c, over, allowances, &mut budget, cx.stop)? {
-                        Gap::Within(mm) => Some(mm),
-                        Gap::Past => return Err(gap_refused()),
-                        Gap::Undecided => None,
-                    }
-                }
-                (UseGeom::Point(uv), None) => point_of(u.start().id()).and_then(|p| {
-                    let d = jet1_at(s, uv.x, uv.y)?.p - lift(p);
-                    let d = d.norm();
-                    (d.is_finite() && d.hi <= cur).then_some(cur)
-                }),
-                _ => Some(cur),
-            };
-            let bound = match shown {
-                Some(mm) if fit.proved && edge_sure => {
-                    if let Some(r) = reach.get_mut(i) {
-                        *r = r.max(mm);
-                    }
-                    certified(mm, u.record().bound.as_ref().map(|r| r.basis))?
-                }
-                _ => {
-                    // A gap only read at samples may peak between them.
-                    let cur = cur.max(gap * PEAK_MARGIN);
-                    if let Some(r) = reach.get_mut(i) {
-                        *r = r.max(cur);
-                    }
-                    if let Some(c) = sure.get_mut(i) {
-                        *c = false;
-                    }
-                    sampled(cur)?
-                }
-            };
-            b.push(Some(bound));
+            Ok((b, marks, budget.used()))
+        };
+    let read = scx_algo::executor::map(executor, surfaces.len(), |k| {
+        surfaces.get(k).map(|(id, fit)| gaps_of(id, fit))
+    })
+    .ok_or(MorphError::Defect(MorphDefect::Fit))?;
+    for ((id, _), read) in surfaces.iter().zip(read) {
+        let (b, marks, used) = read.ok_or(MorphError::Defect(MorphDefect::Fit))??;
+        budget.charge(used)?;
+        for (i, r, certain) in marks {
+            if let Some(most) = reach.get_mut(i) {
+                *most = most.max(r);
+            }
+            if !certain && let Some(c) = sure.get_mut(i) {
+                *c = false;
+            }
         }
         bounds.push((*id, b));
     }
@@ -2244,6 +2288,83 @@ pub(crate) fn moved(
         .map_err(|_| MorphError::Defect(MorphDefect::Pcurve { face: id }))?;
     }
     finished(draft, cx, budget.used())
+}
+
+/// A chosen face's new surface in [`moved`]: its exact image where `exact` and the map has
+/// one ([`exact_face`]), else the kernel's fit of its image ([`kernel_fit`]), else fitted
+/// through the map's smooth piece over the face and then through the map
+/// ([`refit_surface`]).
+enum Image {
+    /// The exact image; `same_uv`: in the face's own uv, so its pcurves stand; `motion`: the
+    /// similarity its edges move by, where the map is one all over the face.
+    Exact {
+        surface: Surface,
+        same_uv: bool,
+        motion: Option<Affine>,
+    },
+    /// A fit of the image, within the aim.
+    Fitted(Refit<Surface>),
+}
+
+/// A moved edge's new curve in [`moved`]: moved whole by a similarity, or fitted.
+enum EdgeImage {
+    /// The curve moved by the similarity its face or the map moves it by: exact.
+    Moved(Curve),
+    /// A fit within the aim.
+    Fitted(Refit<Curve>),
+}
+
+/// Face `f`'s [`Image`] under `map`, each fit within `fit_aim`, charged to `budget`.
+///
+/// # Errors
+///
+/// As [`moved`]'s fits: [`MorphRefusal::NoDomain`], [`MorphRefusal::FaceFit`], the budget, the
+/// stop flag and the fits' defects.
+fn face_image(
+    f: scx_brep::Face<'_>,
+    map: &(impl Moves + Sync),
+    exact: bool,
+    zone: f64,
+    fit_aim: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Image, MorphError> {
+    let refused = MorphError::Refused;
+    let id = f.id();
+    let side = map.one_side(f);
+    let side = side.as_deref().map(crate::space::Space);
+    let known = || match &side {
+        Some(m) => exact_face(f, m, zone),
+        None => exact_face(f, map, zone),
+    };
+    if exact && let Some((surface, uv, motion)) = known() {
+        return Ok(Image::Exact {
+            surface,
+            same_uv: uv == Uv::Same,
+            motion,
+        });
+    }
+    let dom = f
+        .uv_box()
+        .ok_or_else(|| refused(MorphRefusal::NoDomain { face: id }))?;
+    // The kernel's image is a rule too: the fallback that fits every face skips it.
+    if exact && let Some(s) = kernel_fit(f, map, zone, dom, fit_aim, budget, stop)? {
+        return Ok(Image::Fitted(s));
+    }
+    let ours = match &side {
+        Some(m) => match refit_surface(f.surface(), dom, m, fit_aim, budget, stop) {
+            // The piece does not run on as far as the rectangle.
+            Err(MorphError::Refused(_)) => None,
+            done => done?,
+        },
+        None => None,
+    };
+    let s = match ours {
+        Some(s) => s,
+        None => refit_surface(f.surface(), dom, map, fit_aim, budget, stop)?
+            .ok_or_else(|| refused(MorphRefusal::FaceFit { face: id }))?,
+    };
+    Ok(Image::Fitted(s))
 }
 
 /// Face `f`'s image under `map` as the net of the kernel's certified fit of it
