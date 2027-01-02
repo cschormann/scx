@@ -3,6 +3,7 @@
 resolver = "2"
 members = [
     "crates/scx-base",
+    "crates/scx-fmath",
     "crates/scx-num",
     "crates/scx-field",
     "crates/scx-field-eval",
@@ -84,6 +85,7 @@ exclude = ["crates/scx-pin-record", "crates/scx-bench", "crates/scx-lab", "crate
 # scx-difftest is built only when asked for (`-p scx-difftest`).
 default-members = [
     "crates/scx-base",
+    "crates/scx-fmath",
     "crates/scx-num",
     "crates/scx-field",
     "crates/scx-field-eval",
@@ -152,7 +154,7 @@ default-members = [
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-version = "0.8.0"
+version = "0.13.0"
 rust-version = "1.100"
 publish = false
 

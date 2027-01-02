@@ -178,7 +178,15 @@ small part of the resolution, it is that of the two sides' own places in space. 
 and an arc's radius are all read so, however many of them are that near.
 Where the body one step of a move leaves keeps two loops exactly the resolution apart on a face the step changed, it is not
 handed on to a Boolean: the move is made in one.
-Not yet (later slices of PF10945): the cuts, joins, rounds and direct edits still read two places exactly the
+A Boolean keeps a strip exactly the resolution wide between two flat faces, one of each body, plain or nets (#3964,
+`scx-boolean` `clear.rs`): a boss beside a hole, a wall or a floor a pocket leaves. The two face the same way, and one of the two
+faces has to have all the faces about it on its own side of the other's plane, so that the strip ends where the bodies do.
+Left out near flush: where a face about the one of the two and a face about the other face the same way, lean by no more than 1e-3
+from each other and lie nearer than the resolution at the one place looked at, the pair is read as before, whether or not the two are
+in one plane all over. A cube less itself moved by the resolution is so refused, and a step exactly the resolution high with its
+sides flush is still lost: nothing is gained there.
+Not yet (later slices of PF10945): those, two walls that face each other, over a gap or an overlap of exactly the resolution, a strip
+an overhang passes over, and every curved wall. There the cuts and joins, and everywhere the rounds and direct edits, still read two places exactly the
 resolution apart as one. A body with such a wall that the check calls clean is no promise for a later edit: a Boolean on
 it fails today, with `Piece` or `Trace`; a cut that leaves a floor of it opens it; a move of exactly the resolution
 makes no swept tool. A flat profile's own edge of exactly the resolution, and so a block or an extrusion that wide
@@ -319,6 +327,37 @@ A raise is an increase of an entity's accuracy after it was set. It is legitimat
    recorded, with a warning. A real healed import needs it: CTC-05 needs 2.05e-2 at a 1e-5
    resolution, a ratio of 2050. The ratio stays a validity limit for results of our own
    operations.
+   What an operation carries over from its input is not its own result: see "Old faults in an
+   edit's check" below.
+   An edge of an imported solid is raised by at most a fiftieth of the body's size, and past a
+   thousandth only where the faces come together there, they and their edges are longer than the gap,
+   and the check of the body is clean; a warning names the gap (#3236). The faces come together where
+   beside each of five points of the edge a point is found within the zone of both their surfaces, a
+   spline patch taken only as far as it goes. How far off that joint lies is another length than the
+   gap: it may be as far as the line where two square walls at the limit meet. It says nothing of a
+   spline between the five points. Only a round that runs smoothly into a side found flat there by its sag needs no joint, and may
+   stand off it by at most half its radius.
+   Farther off, or in a sheet past a thousandth, the body is refused by name.
+   A seam drawn off its wall (a line between two uses on one surface, past the zone from it) bounds no
+   material, and is laid on the wall at the same place round it (PF13126). Its ends stay at the rims'
+   vertices, which record how far off them it ends; the report names the gap as the file has it. A
+   vertex that only such edges end at, and no face names as a point, is laid on the wall with them.
+   A seam without the room for the move stays as drawn, with its gap recorded: one no longer than twice
+   its gap; one whose line on the wall is not proved, each way, to be no farther from the line as drawn
+   than the gap and the zone; one with another edge of the body, or a point that bounds a face, nearer than twice the move
+   to the line as drawn or to the new one; one with a neighbour that leaves their corner at under 45
+   degrees, whose turning there is not proved small, that is not proved to meet the moved line at most
+   once there, for the line may start beside the corner, or that comes near the two lines again past
+   it; and one that ends that near a pole and not at it. What surface the other edge's face lies on is not
+   asked: two that are not proved the same may be so. Two seams that are both to be laid from one corner
+   are also compared as laid, before any is moved: where the two are not proved to leave each other there
+   and meet nowhere else, both stay.
+   How far a circle's image round a wall is from the circle is a closed form; any other use's bound comes
+   from a search that may end a 64th of the zone past the gap. A bound that ends just past its edge's
+   record stays the use's accuracy, which its readers measure against, and its certificate states a closer
+   one where that is proved: an image at the circle's feet is as far from it as the wall is, and any other
+   is searched against the record. The face's accuracy reads the certificate. A use not proved within its
+   edge's record is the face's accuracy: nothing tells the search's width from a gap.
 4. **It is recorded** as a `Raise { entity, before, after, cert }` in the body's import report, and
    in the `Record` when the body is written back.
 
@@ -333,6 +372,37 @@ input cannot be built within its budget). In particular:
   input accuracies it lies within, no accuracy was lost: there is no `AccuracyPastResolution`
   warning, and its basis is `Measured`, the containment test being the measurement. It is not
   `Stated`, which would claim an importer stated it.
+
+**Old faults in an edit's check** (PF12554, issue #3221, 12-30). The check of a step that is given
+the body before it (`check_edit`, `check_since`, `check_feature`) lists apart, as a warning
+(`Findings::carried`), what that body had already. A fault is carried only where the body before, asked
+the same question, has the same fault at the same place: a record past the ratio limit on an edge
+(`WideEdge`) or vertex (`WideVertex`), an edge whose record bridges its curve's end (`LooseEdge`), and a
+curve's shape (`CurveShape`). The step left the edge or vertex alone, or only trimmed the edge, and left
+it no wider:
+
+- an edge runs on the same curve over the same stretch or a part of it, between faces on the same
+  surfaces, with a record no wider, and the edge before has the same finding, by its own record, basis and
+  ends. Each end answers for itself: an end only the edge's record bridges now was bridged there before.
+  At an end the step made, the curve may stand off its vertex only square to itself, by no more than the
+  old record: the corner lies on the faces, and the curve is off them. A gap along the curve past the
+  zone is the step's;
+- a vertex has the same point and a record no wider, had the finding before, and only such edges end at it;
+- a curve's shape: the edge before, read with its own faces over the stretch in use now, fails first at the
+  same test and parameter, and fails over its own stretch.
+
+What the step wrote excuses nothing: a record it made or raised gives no allowance here. Where the body
+before cannot be asked within the budget, the finding stays the step's.
+
+All else stays a definite finding: a new fault, a wider one, a vertex the step made past its limit
+(also where it lies on a loose edge), an edge past the limit that the step fitted, or one it ran along,
+so that one of its faces is another. The gaps of a trimmed edge are searched again as every changed
+edge's are. `check` alone, without the body before, lists all of it as findings, as before.
+
+A Boolean measures each piece of an edge past the limit again. Where the piece is proved to need less
+than the limit, and where the rewritten body finishes, that is its record, and the old figure is gone: an
+edge that leaves its face over one stretch leaves no wide piece once the stretch is cut away. No record
+goes up by this.
 
 ## 7. Migration (JUDGED)
 
