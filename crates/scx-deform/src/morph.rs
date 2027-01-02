@@ -2367,7 +2367,8 @@ fn face_image(
     Ok(Image::Fitted(s))
 }
 
-/// Face `f`'s image under `map` as the net of the kernel's certified fit of it
+/// Face `f`'s image under `map`, for a face of a plain kind (no net and no procedural face), as
+/// the net of the kernel's certified fit of it
 /// ([`scx_surface::InVolume`]: the surface through a closed-form map, in the surface's own uv)
 /// over the uv box `dom`, where `map` is that closed form all over the face
 /// ([`Moves::volume_over`]); `None` where it is not, where the fit does not come within `aim`,
@@ -2394,6 +2395,12 @@ fn kernel_fit(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Option<Refit<Surface>>, MorphError> {
+    // Only a face of a plain kind. The kernel fits a net or a procedural face through the map
+    // far more slowly than `refit_surface` does, and into a much larger net: a twisted bar's
+    // 9 x 9 sides, bent, took a minute and came out up to 331 x 13.
+    if matches!(f.surface(), Surface::Nurbs(_) | Surface::Procedural(_)) {
+        return Ok(None);
+    }
     let margin = f.rim_accuracy().map_or(0.0, |a| a.length().mm()) + zone;
     let Some(over) = f.bounding_box().map(|b| less(b, margin)) else {
         return Ok(None);
