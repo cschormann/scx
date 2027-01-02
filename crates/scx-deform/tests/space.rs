@@ -601,6 +601,40 @@ fn an_even_twist_is_the_kernels_twist_between_its_ends() {
     assert!(plain.volume_over(inside).is_some());
 }
 
+/// A steady twist turns by nothing at its zero, not at its start: it is the kernel's twist
+/// about that zero, the same turn at every point.
+#[test]
+fn a_steady_twist_is_the_kernels_twist_about_its_zero() {
+    let (at, axis) = ([3.0, -2.0, 1.0], [0.3, 1.0, -0.4]);
+    let len = (0.09_f64 + 1.0 + 0.16).sqrt();
+    let zero = Limit::Point {
+        at: [
+            at[0] + 6.0 * 0.3 / len,
+            at[1] + 6.0 / len,
+            at[2] - 6.0 * 0.4 / len,
+        ],
+    };
+    let twist = TwistMap::steady(at, axis, &zero, 1.3, 50.0, &[], [-10.0, 60.0]).unwrap();
+    let inside: scx_deform::space::Box3 = [(-8.0, 8.0), (4.0, 30.0), (-6.0, 6.0)];
+    let Some(kernel) = twist.volume_over(inside) else {
+        panic!("no closed form inside the steady twist");
+    };
+    for i in 0..5 {
+        for j in 0..5 {
+            let p = scx_num::vector3d::Point3::new(
+                -6.0 + 3.0 * f64::from(i),
+                6.0 + 5.0 * f64::from(j),
+                -4.0 + 2.0 * f64::from(i + j) / 2.0,
+            );
+            let (ours, theirs) = (twist.map_point(p).unwrap(), kernel.map(p));
+            assert!(
+                ours.distance(theirs) < 1e-12,
+                "{p:?}: {ours:?} and {theirs:?}"
+            );
+        }
+    }
+}
+
 /// A bored block twisted whole: the bore's wall is the kernel's fit of its image, a plain net
 /// closed across its seam, and the twist keeps the volume.
 #[test]
